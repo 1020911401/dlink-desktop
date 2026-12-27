@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = ["crates/dlink-signals", "crates/dlink-probe", "crates/dlink-bridge", "crates/dlink-desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+dlink-signals = { path = "crates/dlink-signals" }
+egui = "0.38"
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# 自写 crate 用 O3：烘焙（逐像素 SDF）循环快一倍多，依赖仍用 "s" 控制体积
+[profile.release.package.dlink-desktop]
+opt-level = 3

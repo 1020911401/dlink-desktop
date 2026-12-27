@@ -1,0 +1,9 @@
+[package]
+name = "dlink-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shell-UID bridge for the DiLink desktop: reads `service call autoservice` on the head unit and serves the values on 127.0.0.1 TCP"
+
+[dependencies]
+dlink-signals.workspace = true

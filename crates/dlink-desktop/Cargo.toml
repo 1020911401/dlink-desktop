@@ -1,0 +1,31 @@
+[package]
+name = "dlink-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DiLink 5.0 style desktop (launcher) for BYD Song Pro 2022 — Rust + egui"
+
+[lib]
+name = "dlink_desktop"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "dlink-desktop"
+path = "src/main.rs"
+
+[features]
+# Android NativeActivity build: `cargo build --target aarch64-linux-android --features android`
+android = ["eframe/android-native-activity"]
+
+[dependencies]
+dlink-signals.workspace = true
+egui.workspace = true
+eframe.workspace = true
+chrono.workspace = true
+image.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
+# 启动车机其它 App（默认地图/音乐/拨号）：PackageManager + Activity.startActivity
+jni = "0.21"
+ndk-context = "0.1"

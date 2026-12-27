@@ -1,0 +1,12 @@
+# 构建产物
+/target/
+/dist/
+**/__pycache__/
+
+# 主题生成工具的中间产物（19 MB 视频等）
+/theme-tools/out/
+*.log
+
+# 编辑器
+.vscode/
+.idea/

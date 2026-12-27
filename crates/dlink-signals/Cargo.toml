@@ -1,0 +1,8 @@
+[package]
+name = "dlink-signals"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BYD DiLink vehicle signal layer: model, BYD autoservice interface map, mock + adb sources"
+
+[dependencies]

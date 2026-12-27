@@ -1,0 +1,1103 @@
+//! Application state + the eframe update loop.
+
+use crate::chrome;
+use crate::{acpanel, apps, home, launcher, settings, vehicle};
+use crate::theme::{self, Cv, Palette, ThemeMode};
+use dlink_signals::{ControlCommand, VehicleSource, VehicleState};
+use eframe::egui::{self, Color32, Key, Pos2};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+pub struct MediaState {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub svc: String,
+    pub pos: f32,
+    pub dur: f32,
+    pub playing: bool,
+}
+
+impl Default for MediaState {
+    fn default() -> Self {
+        Self {
+            title: "一路向北".into(),
+            artist: "周杰伦".into(),
+            album: "十一月的萧邦".into(),
+            svc: "蓝牙音乐".into(),
+            pos: 78.0,
+            dur: 269.0,
+            playing: true,
+        }
+    }
+}
+
+impl MediaState {
+    pub fn next(&mut self) {
+        let lib = [
+            ("一路向北", "周杰伦", "十一月的萧邦", 269.0),
+            ("夜曲", "周杰伦", "十一月的萧邦", 226.0),
+            ("晴天", "周杰伦", "叶惠美", 269.0),
+            ("稻香", "周杰伦", "魔杰座", 223.0),
+        ];
+        let idx = lib
+            .iter()
+            .position(|(t, _, _, _)| *t == self.title)
+            .map(|i| (i + 1) % lib.len())
+            .unwrap_or(0);
+        let (t, a, al, d) = lib[idx];
+        self.title = t.into();
+        self.artist = a.into();
+        self.album = al.into();
+        self.dur = d;
+        self.pos = 0.0;
+    }
+    pub fn prev(&mut self) {
+        if self.pos > 5.0 {
+            self.pos = 0.0;
+        } else {
+            self.next();
+        }
+    }
+    pub fn fmt_pos(&self) -> (String, String) {
+        let f = |s: f32| format!("{}:{:02}", (s / 60.0) as u32, (s % 60.0) as u32);
+        (f(self.pos), f(self.dur))
+    }
+}
+
+pub struct NavState {
+    pub eta_min: u32,
+    pub dist_km: f32,
+    pub dest: String,
+    pub road: String,
+    pub progress: f32,
+}
+
+impl Default for NavState {
+    fn default() -> Self {
+        Self {
+            eta_min: 24,
+            dist_km: 9.8,
+            dest: "景洪市人民医院".into(),
+            road: "宣慰大道".into(),
+            progress: 0.42,
+        }
+    }
+}
+
+pub struct ShotCfg {
+    pub path: String,
+    pub wait_frames: u32,
+    pub requested: bool,
+    /// true = 截图后直接退出（CLI --shot）；false = 交互式按 S，截图后弹 toast 继续运行
+    pub exit_after: bool,
+    pub done: Arc<AtomicBool>,
+    pub error: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SourceKind {
+    Mock,
+    /// 车机本机：直接执行 `service call autoservice ...`（需 shell 身份或车机放行）。
+    OnDevice { protocol: Option<dlink_signals::byd::Protocol> },
+    /// PC 经 `adb [-s serial] shell service call ...` 读取。
+    Adb { serial: Option<String>, protocol: Option<dlink_signals::byd::Protocol> },
+    /// 连车机上 shell 身份运行的 `dlink-bridge`（TCP 127.0.0.1:45678）。车机 APK 的默认源。
+    Bridge { addr: Option<String> },
+}
+
+/// 按配置构建数据源。
+pub fn build_source(kind: &SourceKind, sim_seconds: f32) -> Box<dyn VehicleSource> {
+    use dlink_signals::byd::{AdbSource, Shell};
+    match kind {
+        SourceKind::Mock => {
+            let mut m = dlink_signals::mock::MockSource::new();
+            if sim_seconds > 0.0 {
+                m.advance(sim_seconds);
+            }
+            Box::new(m)
+        }
+        SourceKind::OnDevice { protocol } => {
+            let mut a = AdbSource::new(Shell::local(), *protocol);
+            a.label = "车机".into();
+            Box::new(a)
+        }
+        SourceKind::Adb { serial, protocol } => {
+            Box::new(AdbSource::new(Shell::adb(serial.as_deref()), *protocol))
+        }
+        SourceKind::Bridge { addr } => Box::new(dlink_signals::byd::BridgeSource::new(
+            addr.as_deref().unwrap_or(dlink_signals::byd::BRIDGE_ADDR),
+        )),
+    }
+}
+
+pub struct Opts {
+    pub source: SourceKind,
+    pub page: usize,
+    pub theme: ThemeMode,
+    pub clock: Option<(u32, u32)>,
+    pub shot: Option<(String, u32)>,
+    pub sim_seconds: f32,
+    pub size: (f32, f32),
+    pub max_seconds: Option<f32>,
+    pub fullscreen: bool,
+}
+
+pub struct App {
+    pub page: usize,
+    pub page_t: f32,
+    pub t: f32,
+    pub dt: f32,
+    pub frame: u32,
+    pub src: Box<dyn VehicleSource>,
+    pub v: VehicleState,
+    pub disp_soc: f32,
+    pub disp_range: f32,
+    /// 平滑显示的车速（状态栏 / 车辆页一致）
+    pub disp_speed: f32,
+    /// 翻页方向：+1 下一屏（新页从右侧滑入）、-1 上一屏
+    page_dir: f32,
+    pub media: MediaState,
+    pub nav: NavState,
+    pub theme_mode: ThemeMode,
+    pub pal: Palette,
+    pub toast: Option<(String, f32)>,
+    pub clock_override: Option<(u32, u32)>,
+    pub fan_angle: f32,
+    pub shot: Option<ShotCfg>,
+    pub now_hms: (u32, u32, u32),
+    pub weekday: u32,
+    pub date_md: (u32, u32),
+    pub source_label: String,
+    pub max_seconds: Option<f32>,
+    pub apps_opened: Option<(String, f32)>,
+    /// 运行中可切回的车机数据源配置（None = 当前就是实时源或本就来自 mock 参数）。
+    pub live_cfg: Option<SourceKind>,
+    // ---- 性能（22 款车机 GPU/CPU 弱）：背景烘焙贴图 + 智能重绘 ----
+    /// 整页烘焙底图缓存（按 key 找，最多留 4 张 → 翻回已看过的页不用重新烘焙）
+    bg: Vec<(BgKey, egui::TextureHandle)>,
+    /// 无卡片的小号底图（切页滑入动画用，只依赖主题+尺寸）
+    bg_plain: Option<(PlainKey, egui::TextureHandle)>,
+    anim_until: f32,
+    start: std::time::Instant,
+    pub stats: bool,
+    stat_frames: u32,
+    stat_t0: std::time::Instant,
+    stat_cpu: f64,
+    /// 触摸/鼠标滑动起页：按下时的屏幕坐标
+    swipe_start: Option<egui::Pos2>,
+    /// 空调面板（零层级弹层）是否打开、打开了多久
+    pub ac_panel: bool,
+    pub ac_t: f32,
+    /// 默认应用选择（地图/音乐候选下标，持久化在应用私有目录 dlink.conf）
+    pub prefs: Prefs,
+    /// 打开后备箱的二次确认弹窗（Some(elapsed 秒) 表示开着）
+    pub trunk_confirm: Option<f32>,
+    /// 首页大卡样式：false = 地图壁纸，true = 车模壁纸（车身/车门状态）
+    pub home_car: bool,
+    /// 基础强调色（按钮 / 激活页 / 进度条 / 环境光 都由它派生）
+    pub accent: Color32,
+    /// 自定义强调色弹层是否打开
+    pub accent_dialog: bool,
+    /// 三指手势跟踪（活动触点、三指中心起点/最后位置、本轮是否出现过三指）
+    touches: std::collections::BTreeMap<u64, egui::Pos2>,
+    tf_start: Option<egui::Pos2>,
+    tf_last: Option<egui::Pos2>,
+    multi_touch_seen: bool,
+    /// 进程启动时刻（打印冷启动耗时用）
+    init_start: std::time::Instant,
+    first_frame_logged: bool,
+}
+
+/// 默认应用选择（地图/音乐）
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Prefs {
+    pub map_idx: usize,
+    pub music_idx: usize,
+}
+
+/// 车机端持久化路径（应用私有目录，app uid 可写）
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const PREFS_PATH: &str = "/data/user/0/com.dlink.desktop/files/dlink.conf";
+
+fn load_prefs() -> Prefs {
+    let mut p = Prefs::default();
+    let _ = &mut p; // 非 Android 构建不读文件，避免 unused_mut 警告
+    #[cfg(target_os = "android")]
+    if let Ok(s) = std::fs::read_to_string(PREFS_PATH) {
+        for line in s.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                let idx = v.trim().parse::<usize>().unwrap_or(0);
+                match k.trim() {
+                    "map" => p.map_idx = idx.min(launcher::MAP_CANDIDATES.len().saturating_sub(1)),
+                    "music" => p.music_idx = idx.min(launcher::MUSIC_CANDIDATES.len().saturating_sub(1)),
+                    _ => {}
+                }
+            }
+        }
+    }
+    p
+}
+
+/// (dark, 页面, 屏宽 px, 屏高 px, 强调色)
+type BgKey = (bool, usize, u32, u32, u32);
+/// (dark, 屏宽 px, 屏高 px, 强调色)
+type PlainKey = (bool, u32, u32, u32);
+
+fn accent_rgb(c: egui::Color32) -> u32 {
+    ((c.r() as u32) << 16) | ((c.g() as u32) << 8) | c.b() as u32
+}
+
+fn load_prefs_accent() -> egui::Color32 {
+    let mut rgb = 0x0A84FFu32;
+    let _ = &mut rgb; // 同上：非 Android 构建不读文件
+    #[cfg(target_os = "android")]
+    if let Ok(s) = std::fs::read_to_string(PREFS_PATH) {
+        for line in s.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim() == "accent" {
+                    if let Ok(x) = u32::from_str_radix(v.trim().trim_start_matches('#'), 16) {
+                        rgb = x & 0xFFFFFF;
+                    }
+                }
+            }
+        }
+    }
+    egui::Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+}
+
+/// 动画帧率上限：车机（Android）30fps，PC 60fps；空闲时降到 1Hz（时钟/数据轮询足够）。
+pub const ANIM_FPS: u64 = if cfg!(target_os = "android") { 30 } else { 60 };
+pub const IDLE_MS: u64 = 1000;
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, opts: Opts) -> Self {
+        Self::new_with_ctx(&cc.egui_ctx, opts)
+    }
+
+    /// 用任意 `egui::Context` 构建（headless 逻辑测试不经过 eframe）。
+    pub fn new_with_ctx(ctx: &egui::Context, opts: Opts) -> Self {
+        let init_start = std::time::Instant::now();
+        let font_info = theme::install_fonts(ctx);
+        eprintln!("[dlink] fonts: {font_info}");
+        ctx.set_visuals(egui::Visuals::dark());
+        // 单 pass：本 UI 全部自绘，不需要 egui 的二遍布局（车机上少跑一整轮）
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(1).unwrap());
+        let mut src: Box<dyn VehicleSource> = build_source(&opts.source, opts.sim_seconds);
+        // 以 mock 启动时也保留一个实时源配置，设置页的「车机信号」按钮才可用
+        let live_cfg = match &opts.source {
+            SourceKind::Mock => Some(SourceKind::Bridge { addr: None }),
+            other => Some(other.clone()),
+        };
+        let v = src.poll(0.016);
+        let source_label = src.source_name();
+        let now = chrono::Local::now();
+        use chrono::{Datelike, Timelike};
+        let (now_hms, weekday, date_md) = if let Some((h, m)) = opts.clock {
+            ((h, m, 0), now.weekday().number_from_monday(), (now.month(), now.day()))
+        } else {
+            (
+                (now.hour(), now.minute(), now.second()),
+                now.weekday().number_from_monday(),
+                (now.month(), now.day()),
+            )
+        };
+        let night = is_night(now_hms.0);
+        let pal = theme::resolve_palette(opts.theme, night);
+        let shot = opts.shot.map(|(path, wait_frames)| ShotCfg {
+            path,
+            wait_frames: wait_frames.max(2),
+            requested: false,
+            exit_after: true,
+            done: Arc::new(AtomicBool::new(false)),
+            error: Arc::new(AtomicBool::new(false)),
+        });
+        Self {
+            page: opts.page.min(3),
+            page_t: 5.0,
+            t: 0.0,
+            dt: 0.016,
+            frame: 0,
+            disp_soc: v.soc,
+            disp_range: v.range_km,
+            disp_speed: v.speed_kmh,
+            page_dir: 1.0,
+            v,
+            src,
+            media: MediaState::default(),
+            nav: NavState::default(),
+            theme_mode: opts.theme,
+            pal,
+            toast: None,
+            clock_override: opts.clock,
+            fan_angle: 0.0,
+            shot,
+            now_hms,
+            weekday,
+            date_md,
+            source_label,
+            max_seconds: opts.max_seconds,
+            apps_opened: None,
+            live_cfg,
+            bg: Vec::new(),
+            bg_plain: None,
+            anim_until: 2.5,
+            start: std::time::Instant::now(),
+            stats: std::env::var("DLINK_STATS").is_ok(),
+            stat_frames: 0,
+            stat_t0: std::time::Instant::now(),
+            stat_cpu: 0.0,
+            swipe_start: None,
+            // DLINK_DEMO_PANEL=1：启动就展开空调面板（截图/调试用）
+            ac_panel: std::env::var("DLINK_DEMO_PANEL").is_ok(),
+            ac_t: 1.0,
+            prefs: load_prefs(),
+            trunk_confirm: None,
+            home_car: std::env::var("DLINK_DEMO_CAR").is_ok(),
+            accent: std::env::var("DLINK_ACCENT")
+                .ok()
+                .and_then(|h| u32::from_str_radix(h.trim_start_matches('#'), 16).ok())
+                .map(|x| Color32::from_rgb((x >> 16) as u8, (x >> 8) as u8, x as u8))
+                .unwrap_or_else(load_prefs_accent),
+            accent_dialog: std::env::var("DLINK_DEMO_ACCENT").is_ok(),
+            touches: std::collections::BTreeMap::new(),
+            tf_start: None,
+            tf_last: None,
+            multi_touch_seen: false,
+            init_start,
+            first_frame_logged: false,
+        }
+    }
+
+    /// 切换到演示模拟数据（车机上读取不到信号时也能演示界面）。
+    pub fn set_mock_source(&mut self) {
+        if self.read_only_source() && self.source_label.starts_with("模拟") {
+            return;
+        }
+        if self.live_cfg.is_none() {
+            self.live_cfg = Some(SourceKind::OnDevice { protocol: None });
+        }
+        self.src = build_source(&SourceKind::Mock, 0.0);
+        self.v = self.src.poll(0.016);
+        self.source_label = self.src.source_name();
+        self.disp_soc = self.v.soc;
+        self.disp_range = self.v.range_km;
+        self.apps_opened = None;
+        self.toast("已切换为演示模拟数据");
+    }
+
+    /// 切回车机实时数据源。
+    pub fn set_live_source(&mut self) {
+        let Some(cfg) = self.live_cfg.clone() else {
+            self.toast("没有可用的车机数据源配置（请用 --source 启动）");
+            return;
+        };
+        self.src = build_source(&cfg, 0.0);
+        self.v = self.src.poll(0.016);
+        self.source_label = self.src.source_name();
+        self.disp_soc = self.v.soc;
+        self.disp_range = self.v.range_km;
+        self.apps_opened = None;
+        self.toast(format!("正在读取 {} 信号 …", self.source_label));
+    }
+
+    pub fn toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), 0.0));
+    }
+
+    /// 下发车控指令；只读数据源返回 false（并提示），调用方据此决定要不要弹“成功”toast。
+    pub fn cmd(&mut self, c: ControlCommand) -> bool {
+        if self.read_only_source() {
+            self.toast("只读数据源 · 车控指令未下发");
+            return false;
+        }
+        self.src.control(c);
+        // Re-poll immediately so the UI reflects the change in the same frame.
+        let v = self.src.poll(0.0);
+        self.v = v;
+        true
+    }
+
+    pub fn read_only_source(&self) -> bool {
+        !self.src.source_name().starts_with("模拟")
+    }
+
+    pub fn set_page(&mut self, p: usize) {
+        let p = p.min(3);
+        self.ac_panel = false;
+        self.trunk_confirm = None;
+        if self.page != p {
+            self.page_dir = if p > self.page { 1.0 } else { -1.0 };
+            self.page = p;
+            self.page_t = 0.0;
+            self.anim_until = self.t + 0.6;
+        }
+    }
+
+    pub fn is_night(&self) -> bool {
+        is_night(self.now_hms.0)
+    }
+
+    pub fn save_prefs(&self) {
+        #[cfg(target_os = "android")]
+        {
+            if let Some(dir) = std::path::Path::new(PREFS_PATH).parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(
+                PREFS_PATH,
+                format!("map={}\nmusic={}\naccent={:06X}\n", self.prefs.map_idx, self.prefs.music_idx, accent_rgb(self.accent)),
+            );
+        }
+    }
+
+    /// 保存强调色到 dlink.conf（Android），PC 上仅内存生效
+    pub fn save_accent(&mut self) {
+        self.save_prefs();
+    }
+
+    pub fn map_choice(&self) -> (&'static str, &'static str) {
+        launcher::MAP_CANDIDATES[self.prefs.map_idx % launcher::MAP_CANDIDATES.len()]
+    }
+
+    pub fn music_choice(&self) -> (&'static str, &'static str) {
+        launcher::MUSIC_CANDIDATES[self.prefs.music_idx % launcher::MUSIC_CANDIDATES.len()]
+    }
+
+    /// 在「已安装」的候选里切到下一个默认地图
+    pub fn cycle_map(&mut self) {
+        let n = launcher::MAP_CANDIDATES.len();
+        for step in 1..=n {
+            let i = (self.prefs.map_idx + step) % n;
+            if launcher::is_installed(launcher::MAP_CANDIDATES[i].1) {
+                self.prefs.map_idx = i;
+                self.save_prefs();
+                self.toast(format!("默认地图：{}", launcher::MAP_CANDIDATES[i].0));
+                return;
+            }
+        }
+        self.toast("没找到可用的地图应用");
+    }
+
+    pub fn cycle_music(&mut self) {
+        let n = launcher::MUSIC_CANDIDATES.len();
+        for step in 1..=n {
+            let i = (self.prefs.music_idx + step) % n;
+            if launcher::is_installed(launcher::MUSIC_CANDIDATES[i].1) {
+                self.prefs.music_idx = i;
+                self.save_prefs();
+                self.toast(format!("默认音乐：{}", launcher::MUSIC_CANDIDATES[i].0));
+                return;
+            }
+        }
+        self.toast("没找到可用的音乐应用");
+    }
+
+    /// 打开默认地图（高德车机版等）；PC 预览只弹提示
+    pub fn launch_map(&mut self) {
+        let (name, pkg) = self.map_choice();
+        if launcher::launch_package(pkg) {
+            self.toast(format!("打开 {name}"));
+        } else {
+            #[cfg(target_os = "android")]
+            self.toast(format!("未找到 {name}：请先安装，或在「应用 → 桌面设置」切换默认地图"));
+            #[cfg(not(target_os = "android"))]
+            self.toast(format!("（PC 演示）打开 {name}"));
+        }
+    }
+
+    pub fn launch_music(&mut self) {
+        let (name, pkg) = self.music_choice();
+        if launcher::launch_package(pkg) {
+            self.toast(format!("打开 {name}"));
+        } else {
+            #[cfg(target_os = "android")]
+            self.toast(format!("未找到 {name}：请在「应用 → 桌面设置」切换默认音乐"));
+            #[cfg(not(target_os = "android"))]
+            self.toast(format!("（PC 演示）打开 {name}"));
+        }
+    }
+
+    pub fn launch_dial(&mut self) {
+        if launcher::launch_dialer() {
+            // 系统拨号盘已打开，不弹 toast
+        } else {
+            #[cfg(target_os = "android")]
+            self.toast("未找到系统拨号盘");
+            #[cfg(not(target_os = "android"))]
+            self.toast("（PC 演示）打开 蓝牙电话");
+        }
+    }
+
+    /// 打开/关闭空调面板（点 Dock 温度数字、Esc、点幕布）。
+    pub fn toggle_ac_panel(&mut self) {
+        if self.ac_panel {
+            self.ac_panel = false;
+        } else {
+            self.ac_panel = true;
+            self.ac_t = 0.0;
+            self.anim_until = self.t + 0.45;
+        }
+    }
+
+    pub fn close_ac_panel(&mut self) {
+        self.ac_panel = false;
+    }
+
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        let (k1, k2, k3, left, right, up, down, space, esc, h, t, s, c, d, f, n, p, a) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::Num1),
+                i.key_pressed(Key::Num2),
+                i.key_pressed(Key::Num3),
+                i.key_pressed(Key::ArrowLeft),
+                i.key_pressed(Key::ArrowRight),
+                i.key_pressed(Key::ArrowUp),
+                i.key_pressed(Key::ArrowDown),
+                i.key_pressed(Key::Space),
+                i.key_pressed(Key::Escape),
+                i.key_pressed(Key::H),
+                i.key_pressed(Key::T),
+                i.key_pressed(Key::S),
+                i.key_pressed(Key::C),
+                i.key_pressed(Key::D),
+                i.key_pressed(Key::F),
+                i.key_pressed(Key::N),
+                i.key_pressed(Key::P),
+                i.key_pressed(Key::A),
+            )
+        });
+        if k1 || h {
+            self.set_page(0);
+        }
+        if k2 {
+            self.set_page(1);
+        }
+        if k3 || a {
+            self.set_page(2);
+        }
+        if left {
+            self.cmd(ControlCommand::TempDelta { passenger: false, delta: -0.5 });
+        }
+        if right {
+            self.cmd(ControlCommand::TempDelta { passenger: false, delta: 0.5 });
+        }
+        if up {
+            self.cmd(ControlCommand::FanDelta(1));
+        }
+        if down {
+            self.cmd(ControlCommand::FanDelta(-1));
+        }
+        if space {
+            self.media.playing = !self.media.playing;
+        }
+        if n {
+            self.media.next();
+        }
+        if p {
+            self.media.prev();
+        }
+        if t {
+            self.cycle_theme();
+        }
+        // c/d/f 是演示用快捷车控：只读数据源（车机/bridge）下不能假装成功
+        if c || d || f {
+            if self.read_only_source() {
+                self.toast("只读数据源 · 车控指令未下发");
+            } else {
+                if c {
+                    self.cmd(ControlCommand::ToggleCharging);
+                    let on = self.v.charging;
+                    self.toast(if on { "已插枪 · 交流充电 6.6 kW" } else { "已拔枪 · 停止充电" });
+                }
+                if d {
+                    self.cmd(ControlCommand::ToggleDriverDoor);
+                    let open = self.v.doors.fl;
+                    self.toast(if open { "主驾车门已打开" } else { "主驾车门已关闭" });
+                }
+                if f {
+                    self.cmd(ControlCommand::ToggleDefrost);
+                    self.toast(if self.v.ac.defrost { "前风挡除雾 开" } else { "前风挡除雾 关" });
+                }
+            }
+        }
+        if s {
+            let path = std::env::var("TMPDIR")
+                .or_else(|_| std::env::var("TEMP"))
+                .unwrap_or_else(|_| ".".into());
+            let p = format!("{path}/dlink_shot_{}.png", self.frame);
+            // 交互式截图：保存后弹 toast 继续运行，不退出程序
+            self.request_shot(p, false);
+        }
+        if esc {
+            if self.accent_dialog {
+                self.accent_dialog = false;
+            } else if self.trunk_confirm.is_some() {
+                self.trunk_confirm = None;
+            } else if self.ac_panel {
+                self.ac_panel = false;
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    pub fn cycle_theme(&mut self) {
+        self.theme_mode = match self.theme_mode {
+            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Auto,
+            ThemeMode::Auto => ThemeMode::Dark,
+        };
+        let name = match self.theme_mode {
+            ThemeMode::Dark => "深色主题",
+            ThemeMode::Light => "浅色主题",
+            ThemeMode::Auto => "跟随时间自动切换",
+        };
+        self.toast(name);
+    }
+
+    pub fn set_theme(&mut self, m: ThemeMode) {
+        if self.theme_mode != m {
+            self.theme_mode = m;
+            let name = match m {
+                ThemeMode::Dark => "深色主题",
+                ThemeMode::Light => "浅色主题",
+                ThemeMode::Auto => "跟随时间自动切换",
+            };
+            self.toast(name);
+        }
+    }
+
+    pub fn request_shot(&mut self, path: String, exit_after: bool) {
+        if self.shot.is_some() {
+            return;
+        }
+        self.shot = Some(ShotCfg {
+            path,
+            wait_frames: 2,
+            requested: false,
+            exit_after,
+            done: Arc::new(AtomicBool::new(false)),
+            error: Arc::new(AtomicBool::new(false)),
+        });
+    }
+
+    fn update_clock(&mut self) {
+        if let Some((h, m)) = self.clock_override {
+            let secs = (self.t as u32) % 60;
+            self.now_hms = (h, m, secs);
+        } else {
+            let now = chrono::Local::now();
+            use chrono::{Datelike, Timelike};
+            self.now_hms = (now.hour(), now.minute(), now.second());
+            self.weekday = now.weekday().number_from_monday();
+            self.date_md = (now.month(), now.day());
+        }
+    }
+}
+
+pub fn is_night(hour: u32) -> bool {
+    !(6..18).contains(&hour)
+}
+
+pub fn weekday_cn(w: u32) -> &'static str {
+    match w {
+        1 => "周一",
+        2 => "周二",
+        3 => "周三",
+        4 => "周四",
+        5 => "周五",
+        6 => "周六",
+        _ => "周日",
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.ui_impl(ui);
+    }
+}
+
+impl App {
+    /// 绘制一帧（eframe 入口与 headless 交互测试共用）。
+    pub fn ui_impl(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let ctx = &ctx;
+        let frame_t0 = std::time::Instant::now();
+        self.frame += 1;
+        let raw_dt_in = ctx.input(|i| i.stable_dt);
+        // 休眠/后台回来（息屏、切走再回来）：间隔 > 5s 视为唤醒，清掉残留瞬时状态并立刻全速重绘 1.5s
+        let woke = raw_dt_in > 5.0;
+        let raw_dt = raw_dt_in.clamp(0.001, 3.0);
+        let dt = raw_dt.clamp(0.001, 0.1);
+        self.dt = dt;
+        self.t += raw_dt;
+        self.page_t += dt;
+        if woke {
+            self.toast = None;
+            self.apps_opened = None;
+            self.swipe_start = None;
+            self.page_t = 5.0; // 不让切页动画在唤醒时重播
+            self.anim_until = self.t + 1.5;
+            eprintln!("[dlink] wake after {:.1}s sleep", raw_dt_in);
+        }
+
+        // 任何输入都让界面在接下来 1.5 s 内按 ANIM_FPS 动起来
+        let touched = ctx.input(|i| {
+            i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released() || !i.events.is_empty()
+        });
+        if touched {
+            // 交互后只全速重绘 0.9s（悬停/按压动画最长 0.14s，页面滑入 0.28s，留足余量又省电）
+            self.anim_until = self.t + 0.9;
+        }
+
+        self.update_clock();
+
+        // ---- vehicle data ----
+        self.v = self.src.poll(dt);
+        self.source_label = self.src.source_name();
+        if self.v.data_valid {
+            self.disp_soc = theme::ease(self.disp_soc, self.v.soc, 3.5, dt);
+            self.disp_range = theme::ease(self.disp_range, self.v.range_km, 3.5, dt);
+        }
+        self.disp_speed = theme::ease(self.disp_speed, self.v.speed_kmh, 5.0, dt);
+        if self.ac_panel {
+            self.ac_t += dt;
+        } else {
+            self.ac_t = 0.0;
+        }
+        if let Some(t) = &mut self.trunk_confirm {
+            *t += dt;
+        }
+        // 只有「正在动」的时候才推进装饰动画（风扇旋转、导航车标），静止时图形保持不重绘
+        let mut animating = self.shot.is_some()
+            || self.accent_dialog
+            || self.trunk_confirm.map(|t| t < 0.35).unwrap_or(false)
+            || (self.ac_panel && self.ac_t < 0.30)
+            || self.toast.is_some()
+            || self.apps_opened.is_some()
+            || self.page_t < 0.8
+            || self.t < self.anim_until
+            || self.frame <= 3;
+        if animating && self.v.ac.on {
+            self.fan_angle += dt * (1.2 + self.v.ac.fan as f32 * 0.9);
+        }
+        // ---- media ----
+        if self.media.playing {
+            self.media.pos += raw_dt.min(2.0);
+            if self.media.pos >= self.media.dur {
+                self.media.next();
+            }
+        }
+        // ---- nav ----
+        if animating {
+            self.nav.progress = (self.nav.progress + dt * 0.0025) % 1.0;
+        }
+        // toast/高亮计时用真实时间（空闲 1Hz 帧下 dt 被截到 0.1 会让 toast 拖 10 倍时长）
+        if let Some((_, el)) = &mut self.toast {
+            *el += raw_dt.min(0.5);
+            if *el > 2.4 {
+                self.toast = None;
+            }
+        }
+        if let Some((_, el)) = &mut self.apps_opened {
+            *el += raw_dt.min(0.5);
+            if *el > 3.0 {
+                self.apps_opened = None;
+            }
+        }
+
+        self.handle_keys(ctx);
+        // 调试钩子：DLINK_DEMO_SWIPE=<帧号> 在第 N 帧自动翻下一页（用于截切页动效）
+        if let Ok(v) = std::env::var("DLINK_DEMO_SWIPE") {
+            if let Ok(f) = v.parse::<u32>() {
+                if self.frame == f {
+                    let next = (self.page + 1).min(2);
+                    self.set_page(next);
+                }
+            }
+        }
+        // ---- 三指手势（DiLink 5.0 / 宋 L 同款）：三指上下滑调主驾温度、左右滑调风量 ----
+        {
+            let tev: Vec<(u64, egui::TouchPhase, egui::Pos2)> = ctx.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::Touch { id, phase, pos, .. } => Some((id.0, *phase, *pos)),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            for (id, phase, pos) in tev {
+                match phase {
+                    egui::TouchPhase::Start | egui::TouchPhase::Move => {
+                        self.touches.insert(id, pos);
+                    }
+                    egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                        self.touches.remove(&id);
+                    }
+                }
+            }
+            if self.touches.len() >= 3 {
+                self.multi_touch_seen = true;
+                let mut sx = 0.0f32;
+                let mut sy = 0.0f32;
+                for pt in self.touches.values() {
+                    sx += pt.x;
+                    sy += pt.y;
+                }
+                let n = self.touches.len() as f32;
+                let c = egui::pos2(sx / n, sy / n);
+                if self.tf_start.is_none() {
+                    self.tf_start = Some(c);
+                }
+                self.tf_last = Some(c);
+            } else if let Some(start) = self.tf_start.take() {
+                if let Some(last) = self.tf_last.take() {
+                    let dv = last - start;
+                    if dv.length() > 70.0 {
+                        if dv.x.abs() > dv.y.abs() {
+                            let step: i8 = if dv.x > 0.0 { 1 } else { -1 };
+                            if self.cmd(ControlCommand::FanDelta(step)) {
+                                self.toast(format!("三指滑动 · 风量 {} 档", self.v.ac.fan));
+                            }
+                        } else {
+                            // 上滑升温、下滑降温（0.5°C/次）
+                            let delta = if dv.y < 0.0 { 0.5 } else { -0.5 };
+                            if self.cmd(ControlCommand::TempDelta { passenger: false, delta }) {
+                                self.toast(format!("三指滑动 · 主驾 {:.1}°C", self.v.ac.temp_driver));
+                            }
+                        }
+                        self.anim_until = self.t + 1.0;
+                    }
+                }
+            } else {
+                self.tf_last = None;
+            }
+        }
+        // 左右滑动切页（触摸屏主操作）：按下→抬起，横向位移 > 110、纵向 < 70，且不是从 Dock 区起手
+        {
+            let (pressed_at, released, ptr) = ctx.input(|i| {
+                let p = if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None };
+                (p, i.pointer.any_released(), i.pointer.interact_pos())
+            });
+            if let Some(p) = pressed_at {
+                self.swipe_start = Some(p);
+            }
+            if released && (self.ac_panel || self.trunk_confirm.is_some()) {
+                self.swipe_start = None;
+            } else if released {
+                if self.multi_touch_seen {
+                    // 三指手势的抬手不要被当成单指滑动切页
+                    self.swipe_start = None;
+                    self.multi_touch_seen = false;
+                } else if let (Some(s), Some(e)) = (self.swipe_start.take(), ptr) {
+                    let dx = e.x - s.x;
+                    let dy = (e.y - s.y).abs();
+                    let h = ctx.content_rect().height();
+                    if dx.abs() > 110.0 && dy < 70.0 && s.y < h * 0.87 {
+                        if dx < 0.0 {
+                            if self.page < 3 {
+                                self.set_page(self.page + 1);
+                            }
+                        } else {
+                            self.set_page(self.page.saturating_sub(1));
+                        }
+                        self.anim_until = self.t + 0.6;
+                    }
+                }
+            }
+        }
+        // 键盘/点击可能刚改了页面、弹了 toast，重新评估这一帧是否要连续重绘
+        animating = animating
+            || self.toast.is_some()
+            || self.apps_opened.is_some()
+            || self.page_t < 0.8
+            || self.t < self.anim_until;
+        self.pal = theme::resolve_palette(self.theme_mode, self.is_night()).with_accent(self.accent);
+
+        let pal = self.pal;
+        let screen = ui.max_rect();
+        let cv = Cv::new(ui, screen, pal);
+        // 静态底图 = 渐变 + 光晕 + 本页所有卡片底板/描边/阴影 + Dock，按 (主题, 页面, 尺寸) 烘焙成一张纹理，
+        // 每帧只画一个 quad；相应的 cv.card() / Dock 底板会自动跳过。
+        // 滑入动画期间卡片会跟着页面位移，所以那 0.28s 用「无卡片」的小纹理 + 逐帧画卡片，动画结束切回烘焙图。
+        let pp = ctx.pixels_per_point();
+        let pw = (screen.width() * pp).round() as u32;
+        let ph = (screen.height() * pp).round() as u32;
+        let key: BgKey = (pal.dark, self.page, pw, ph, accent_rgb(self.accent));
+        let need_bake = !self.bg.iter().any(|(k, _)| *k == key);
+        // DLINK_LIVE_CARDS=1：不烘焙卡片（A/B 对比/排查用）
+        let live_cards = std::env::var("DLINK_LIVE_CARDS").is_ok();
+        let cards = if live_cards { Vec::new() } else { theme::page_cards(self.page, &pal) };
+        if need_bake {
+            let tw = pw.min(2560) as usize;
+            let th = ((ph as f32) * (tw as f32 / pw.max(1) as f32)).round().max(1.0) as usize;
+            let t0 = std::time::Instant::now();
+            let img = theme::bake_scene(&pal, tw, th, screen.width(), screen.height(), &cards);
+            if self.stats {
+                eprintln!("[stats] bake page {} {}x{} in {:.1} ms", self.page, tw, th, t0.elapsed().as_secs_f32() * 1000.0);
+            }
+            let tex = ctx.load_texture("dl_bg", img, egui::TextureOptions::LINEAR);
+            if self.bg.len() >= 4 {
+                let _ = self.bg.remove(0);
+            }
+            self.bg.push((key, tex));
+            // 烘焙这一帧会明显超时（长帧），把切页动画计时归零，滑入动画从下一帧重新开始、不被长帧吞掉
+            if self.page_t < 0.28 {
+                self.page_t = 0.0;
+            }
+        }
+
+        // 切页滑入：0.28s 缓出，新页从翻页方向偏 72 单位滑到位；静止时 dx = 0，无额外开销
+        let tr = (self.page_t / 0.28).clamp(0.0, 1.0);
+        let dx = if tr < 1.0 { self.page_dir * 72.0 * (1.0 - theme::ease_out_cubic(tr)) } else { 0.0 };
+        let sliding = dx.abs() > 0.01;
+
+        let mut cv = cv;
+        if sliding {
+            let pkey: PlainKey = (pal.dark, pw, ph, accent_rgb(self.accent));
+            if self.bg_plain.as_ref().map(|(k, _)| *k != pkey).unwrap_or(true) {
+                let img = theme::bake_scene(&pal, 640, 360, screen.width(), screen.height(), &[]);
+                let tex = ctx.load_texture("dl_bg_plain", img, egui::TextureOptions::LINEAR);
+                self.bg_plain = Some((pkey, tex));
+            }
+            if let Some((_, tex)) = &self.bg_plain {
+                cv.p.image(
+                    tex.id(),
+                    screen,
+                    egui::Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            // 滑入期间不填 baked → 页面把卡片（含阴影）画在平移后的画布上
+        } else {
+            cv.baked = cards.iter().map(|c| c.r).collect();
+            if let Some((_, tex)) = self.bg.iter().find(|(k, _)| *k == key) {
+                cv.p.image(
+                    tex.id(),
+                    screen,
+                    egui::Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+        }
+
+        let pcv = if sliding { cv.shift(dx, 0.0) } else { cv.clone() };
+        let pcv = &pcv;
+        match self.page {
+            0 => home::draw(ui, pcv, self),
+            1 => vehicle::draw(ui, pcv, self),
+            2 => apps::draw(ui, pcv, self),
+            _ => settings::draw(ui, pcv, self),
+        }
+
+        chrome::status_bar(ui, &cv, self);
+        chrome::dock(ui, &cv, self);
+        if self.ac_panel {
+            acpanel::draw(ui, &cv, self);
+        }
+        if self.trunk_confirm.is_some() {
+            vehicle::trunk_confirm(ui, &cv, self);
+        }
+        if self.accent_dialog {
+            settings::accent_dialog(ui, &cv, self);
+        }
+        chrome::toast(ui, &cv, self);
+
+        // ---- screenshot / auto-exit ----
+        if let Some(shot) = &mut self.shot {
+            if !shot.requested && self.frame >= shot.wait_frames {
+                shot.requested = true;
+                let path = shot.path.clone();
+                let done = shot.done.clone();
+                let err = shot.error.clone();
+                ctx.request_screenshot(move |img| {
+                    let [w, h] = img.resolution();
+                    let mut bytes = Vec::with_capacity(w * h * 4);
+                    for p in img.pixels() {
+                        bytes.extend_from_slice(&p.to_array());
+                    }
+                    match image::RgbaImage::from_raw(w as u32, h as u32, bytes) {
+                        Some(buf) => {
+                            if let Some(parent) = std::path::Path::new(&path).parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            match buf.save(&path) {
+                                Ok(()) => eprintln!("[dlink] screenshot saved: {path} ({w}x{h})"),
+                                Err(e) => {
+                                    eprintln!("[dlink] screenshot save failed: {e}");
+                                    err.store(true, Ordering::SeqCst);
+                                }
+                            }
+                        }
+                        None => {
+                            eprintln!("[dlink] screenshot buffer mismatch");
+                            err.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+        }
+        let mut shot_finish: Option<(bool, bool, String)> = None;
+        if let Some(shot) = &self.shot {
+            if shot.done.load(Ordering::SeqCst) {
+                shot_finish = Some((shot.exit_after, shot.error.load(Ordering::SeqCst), shot.path.clone()));
+            }
+        }
+        if let Some((exit_after, failed, path)) = shot_finish {
+            if exit_after {
+                std::process::exit(if failed { 1 } else { 0 });
+            }
+            self.shot = None;
+            if failed {
+                self.toast("截图保存失败");
+            } else {
+                self.toast(format!("截图已保存：{path}"));
+            }
+        }
+        if let Some(max_s) = self.max_seconds {
+            if self.start.elapsed().as_secs_f32() > max_s {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        // ---- 帧调度：动画 30fps(车机)/60fps(PC)，静止时 1Hz ----
+        // 不再无条件 request_repaint()——车机空闲时几乎不耗 CPU/GPU。
+        if animating {
+            ctx.request_repaint_after(std::time::Duration::from_millis(1000 / ANIM_FPS));
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(IDLE_MS));
+        }
+        if !self.first_frame_logged {
+            self.first_frame_logged = true;
+            eprintln!(
+                "[dlink] init+first frame ready in {:.1} ms (incl. bg bake)",
+                self.init_start.elapsed().as_secs_f32() * 1000.0
+            );
+        }
+        if self.stats {
+            self.stat_frames += 1;
+            self.stat_cpu += frame_t0.elapsed().as_secs_f64();
+            let el = self.stat_t0.elapsed().as_secs_f64();
+            if el >= 5.0 {
+                eprintln!(
+                    "[stats] {:.1} fps | update {:.2} ms/frame | animating={} | frame #{}",
+                    self.stat_frames as f64 / el,
+                    self.stat_cpu * 1000.0 / self.stat_frames.max(1) as f64,
+                    animating,
+                    self.frame
+                );
+                self.stat_frames = 0;
+                self.stat_cpu = 0.0;
+                self.stat_t0 = std::time::Instant::now();
+            }
+        }
+    }
+}
+
+/// Design-space point helper (unused placeholder to keep imports tidy).
+#[allow(dead_code)]
+pub fn _p(x: f32, y: f32) -> Pos2 {
+    Pos2::new(x, y)
+}

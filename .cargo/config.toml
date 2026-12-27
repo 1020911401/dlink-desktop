@@ -1,0 +1,20 @@
+# No MSVC build tools on this machine: use the mingw-w64 gnu toolchain for Windows.
+[build]
+target = "x86_64-pc-windows-gnu"
+
+[target.x86_64-pc-windows-gnu]
+linker = "D:/WinRust/binutils/mingw64/bin/gcc.exe"
+ar = "D:/WinRust/binutils/mingw64/bin/gcc-ar.exe"
+
+# Android (aarch64): NDK r27c clang. Build with --target aarch64-linux-android --features android
+[target.aarch64-linux-android]
+linker = "D:/android/android-ndk-r27c/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android26-clang.cmd"
+ar = "D:/android/android-ndk-r27c/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe"
+
+# Static aarch64 (runs on the head unit as shell uid, no bionic deps): rust-lld + bundled musl
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+
+[env]
+CC_aarch64_linux_android = "D:/android/android-ndk-r27c/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android26-clang.cmd"
+AR_aarch64_linux_android = "D:/android/android-ndk-r27c/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe"

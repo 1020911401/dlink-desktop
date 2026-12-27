@@ -1,0 +1,9 @@
+[package]
+name = "dlink-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Probe a BYD DiLink head unit: try candidate vehicle-signal addresses via `service call autoservice` (run on the head unit or through adb shell)"
+
+[dependencies]
+dlink-signals.workspace = true
