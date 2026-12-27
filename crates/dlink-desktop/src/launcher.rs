@@ -18,6 +18,77 @@ pub const MUSIC_CANDIDATES: &[(&str, &str)] = &[
     ("酷狗音乐", "com.kugou.android"),
 ];
 
+/// 动态枚举车机上「有桌面入口」的应用：(显示名, 包名)。PC 预览返回空（走固定候选表）。
+pub fn installed_launcher_apps() -> Vec<(String, String)> {
+    #[cfg(target_os = "android")]
+    {
+        jni_impl::launcher_apps()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Vec::new()
+    }
+}
+
+/// 应用名/包名像不像「地图 / 导航」：车机上装的地图五花八门（高德车机版 / 百度 / 厂商定制），
+/// 固定候选表认不出时用名字关键词兜底。
+pub fn looks_like_map(label: &str, pkg: &str) -> bool {
+    label.contains("地图")
+        || label.contains("导航")
+        || pkg.contains("autonavi")
+        || pkg.contains("naviauto")
+        || pkg.contains("baidu.BaiduMap")
+        || pkg.contains("tencent.map")
+}
+
+/// 同上：像不像音乐播放器
+pub fn looks_like_music(label: &str, pkg: &str) -> bool {
+    label.contains("音乐")
+        || label.contains("汽水")
+        || pkg.contains("music")
+        || pkg.contains("kugou")
+        || pkg.contains("luna.music")
+}
+
+/// 车机上可选的地图候选：动态枚举（装了什么就能选什么）+ 固定候选表兜底。
+/// PC 预览无 JNI 枚举 → 结果就是固定候选表（测试按此断言）。
+pub fn map_candidates() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (l, p) in installed_launcher_apps() {
+        if looks_like_map(&l, &p) && !out.iter().any(|(_, q)| *q == p) {
+            out.push((l, p));
+        }
+    }
+    for (n, p) in MAP_CANDIDATES {
+        if !out.iter().any(|(_, q)| q == p) && is_installed(p) {
+            out.push((n.to_string(), p.to_string()));
+        }
+    }
+    if out.is_empty() {
+        out.extend(MAP_CANDIDATES.iter().map(|(n, p)| (n.to_string(), p.to_string())));
+    }
+    out
+}
+
+/// 车机上可选的音乐候选：动态枚举 + 固定候选表兜底（同上）
+pub fn music_candidates() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (l, p) in installed_launcher_apps() {
+        if looks_like_music(&l, &p) && !out.iter().any(|(_, q)| *q == p) {
+            out.push((l, p));
+        }
+    }
+    for (n, p) in MUSIC_CANDIDATES {
+        if !out.iter().any(|(_, q)| q == p) && is_installed(p) {
+            out.push((n.to_string(), p.to_string()));
+        }
+    }
+    if out.is_empty() {
+        out.extend(MUSIC_CANDIDATES.iter().map(|(n, p)| (n.to_string(), p.to_string())));
+    }
+    out
+}
+
 pub fn is_installed(pkg: &str) -> bool {
     #[cfg(target_os = "android")]
     {
@@ -112,6 +183,79 @@ mod jni_impl {
         } else {
             Some(intent)
         }
+    }
+
+    /// 列出车机上带桌面入口的应用：ResolveInfo.loadLabel(pm) 拿显示名，activityInfo.packageName 拿包名。
+    /// 只读（不启动任何东西），失败一律返回空表走固定候选兜底。
+    pub fn launcher_apps() -> Vec<(String, String)> {
+        with_activity(|env, activity| {
+            let pm = env
+                .call_method(activity, "getPackageManager", "()Landroid/content/pm/PackageManager;", &[])
+                .ok()?
+                .l()
+                .ok()?;
+            let main = env.new_string("android.intent.action.MAIN").ok()?;
+            let intent = env
+                .new_object("android/content/Intent", "(Ljava/lang/String;)V", &[JValue::Object(&JObject::from(main))])
+                .ok()?;
+            let cat = env.new_string("android.intent.category.LAUNCHER").ok()?;
+            env.call_method(
+                &intent,
+                "addCategory",
+                "(Ljava/lang/String;)Landroid/content/Intent;",
+                &[JValue::Object(&JObject::from(cat))],
+            )
+            .ok()?;
+            let list = env
+                .call_method(
+                    &pm,
+                    "queryIntentActivities",
+                    "(Landroid/content/Intent;I)Ljava/util/List;",
+                    &[JValue::Object(&intent), JValue::Int(0)],
+                )
+                .ok()?
+                .l()
+                .ok()?;
+            let size = env.call_method(&list, "size", "()I", &[]).ok()?.i().ok()?;
+            let mut out: Vec<(String, String)> = Vec::new();
+            for i in 0..size {
+                let ri = match env.call_method(&list, "get", "(I)Ljava/lang/Object;", &[JValue::Int(i)]).ok().and_then(|v| v.l().ok()) {
+                    Some(x) => x,
+                    None => continue,
+                };
+                let label: String = match env
+                    .call_method(&ri, "loadLabel", "(Landroid/content/pm/PackageManager;)Ljava/lang/CharSequence;", &[JValue::Object(&pm)])
+                    .ok()
+                    .and_then(|v| v.l().ok())
+                    .and_then(|lbl| env.call_method(&lbl, "toString", "()Ljava/lang/String;", &[]).ok())
+                    .and_then(|s| s.l().ok())
+                {
+                    Some(s) => {
+                        let js = jni::objects::JString::from(s);
+                        env.get_string(&js).map(String::from).unwrap_or_default()
+                    }
+                    None => String::new(),
+                };
+                let pkg: String = match env
+                    .get_field(&ri, "activityInfo", "Landroid/content/pm/ActivityInfo;")
+                    .ok()
+                    .and_then(|v| v.l().ok())
+                    .and_then(|ai| env.get_field(&ai, "packageName", "Ljava/lang/String;").ok())
+                    .and_then(|v| v.l().ok())
+                {
+                    Some(p) => {
+                        let js = jni::objects::JString::from(p);
+                        env.get_string(&js).map(String::from).unwrap_or_default()
+                    }
+                    None => String::new(),
+                };
+                if !pkg.is_empty() {
+                    out.push((label, pkg));
+                }
+            }
+            Some(out)
+        })
+        .unwrap_or_default()
     }
 
     pub fn installed(pkg: &str) -> bool {

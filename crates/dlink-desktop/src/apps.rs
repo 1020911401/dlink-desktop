@@ -51,9 +51,9 @@ pub fn draw(ui: &mut egui::Ui, cv: &Cv, app: &mut App) {
     let tw = (1840.0 - 3.0 * gap) / 4.0;
     let th = (764.0 - 2.0 * gap) / 3.0;
     // 第 2 个磁贴（音乐）名字跟随「默认音乐」：车机装的是汽水音乐就显示汽水音乐，不再写死酷我
-    let (music_name, _) = app.music_choice();
+    let music_name = app.music_choice().0;
     for (i, (name, icon, color, sub)) in ALL_APPS.iter().enumerate() {
-        let name: &str = if i == 1 { music_name } else { name };
+        let name: &str = if i == 1 { music_name.as_str() } else { name };
         let x = gx + (i % 4) as f32 * (tw + gap);
         let y = gy + (i / 4) as f32 * (th + gap);
         let r = dr(x, y, tw, th);

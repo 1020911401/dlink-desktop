@@ -191,6 +191,9 @@ pub struct App {
     pub ac_t: f32,
     /// 默认应用选择（地图/音乐候选下标，持久化在应用私有目录 dlink.conf）
     pub prefs: Prefs,
+    /// 车机上真正能选的地图 / 音乐应用（启动时动态枚举 → 装了什么就有什么；PC 预览 = 固定候选表）
+    pub maps: Vec<(String, String)>,
+    pub musics: Vec<(String, String)>,
     /// 打开后备箱的二次确认弹窗（Some(elapsed 秒) 表示开着）
     pub trunk_confirm: Option<f32>,
     /// 首页大卡样式：false = 地图壁纸，true = 车模壁纸（车身/车门状态）
@@ -352,6 +355,8 @@ impl App {
             ac_panel: std::env::var("DLINK_DEMO_PANEL").is_ok(),
             ac_t: 1.0,
             prefs: load_prefs(),
+            maps: launcher::map_candidates(),
+            musics: launcher::music_candidates(),
             trunk_confirm: None,
             home_car: std::env::var("DLINK_DEMO_CAR").is_ok(),
             accent: std::env::var("DLINK_ACCENT")
@@ -456,47 +461,46 @@ impl App {
         self.save_prefs();
     }
 
-    pub fn map_choice(&self) -> (&'static str, &'static str) {
-        launcher::MAP_CANDIDATES[self.prefs.map_idx % launcher::MAP_CANDIDATES.len()]
+    pub fn map_choice(&self) -> (String, String) {
+        let n = self.maps.len().max(1);
+        self.maps[self.prefs.map_idx % n].clone()
     }
 
-    pub fn music_choice(&self) -> (&'static str, &'static str) {
-        launcher::MUSIC_CANDIDATES[self.prefs.music_idx % launcher::MUSIC_CANDIDATES.len()]
+    pub fn music_choice(&self) -> (String, String) {
+        let n = self.musics.len().max(1);
+        self.musics[self.prefs.music_idx % n].clone()
     }
 
-    /// 在「已安装」的候选里切到下一个默认地图
+    /// 在「已安装」的候选里切到下一个默认地图（候选 = 启动时从车机枚举出来的，装了什么就有什么）
     pub fn cycle_map(&mut self) {
-        let n = launcher::MAP_CANDIDATES.len();
-        for step in 1..=n {
-            let i = (self.prefs.map_idx + step) % n;
-            if launcher::is_installed(launcher::MAP_CANDIDATES[i].1) {
-                self.prefs.map_idx = i;
-                self.save_prefs();
-                self.toast(format!("默认地图：{}", launcher::MAP_CANDIDATES[i].0));
-                return;
-            }
+        let n = self.maps.len();
+        if n == 0 {
+            self.toast("没找到可用的地图应用");
+            return;
         }
-        self.toast("没找到可用的地图应用");
+        self.prefs.map_idx = (self.prefs.map_idx + 1) % n;
+        self.save_prefs();
+        let name = self.maps[self.prefs.map_idx].0.clone();
+        self.toast(format!("默认地图：{name}"));
     }
 
+    /// 同上：在枚举到的音乐应用里切到下一个
     pub fn cycle_music(&mut self) {
-        let n = launcher::MUSIC_CANDIDATES.len();
-        for step in 1..=n {
-            let i = (self.prefs.music_idx + step) % n;
-            if launcher::is_installed(launcher::MUSIC_CANDIDATES[i].1) {
-                self.prefs.music_idx = i;
-                self.save_prefs();
-                self.toast(format!("默认音乐：{}", launcher::MUSIC_CANDIDATES[i].0));
-                return;
-            }
+        let n = self.musics.len();
+        if n == 0 {
+            self.toast("没找到可用的音乐应用");
+            return;
         }
-        self.toast("没找到可用的音乐应用");
+        self.prefs.music_idx = (self.prefs.music_idx + 1) % n;
+        self.save_prefs();
+        let name = self.musics[self.prefs.music_idx].0.clone();
+        self.toast(format!("默认音乐：{name}"));
     }
 
     /// 打开默认地图（高德车机版等）；PC 预览只弹提示
     pub fn launch_map(&mut self) {
         let (name, pkg) = self.map_choice();
-        if launcher::launch_package(pkg) {
+        if launcher::launch_package(&pkg) {
             self.toast(format!("打开 {name}"));
         } else {
             #[cfg(target_os = "android")]
@@ -508,7 +512,7 @@ impl App {
 
     pub fn launch_music(&mut self) {
         let (name, pkg) = self.music_choice();
-        if launcher::launch_package(pkg) {
+        if launcher::launch_package(&pkg) {
             self.toast(format!("打开 {name}"));
         } else {
             #[cfg(target_os = "android")]
