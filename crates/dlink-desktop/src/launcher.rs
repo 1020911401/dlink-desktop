@@ -9,9 +9,10 @@ pub const MAP_CANDIDATES: &[(&str, &str)] = &[
     ("百度地图", "com.baidu.BaiduMap"),
 ];
 
-/// 默认音乐候选
+/// 默认音乐候选（顺序即循环切换顺序；第一个是车机自带的酷我）
 pub const MUSIC_CANDIDATES: &[(&str, &str)] = &[
     ("酷我音乐车机版", "com.kuwo.kwmusiccar"),
+    ("汽水音乐", "com.luna.music"),
     ("QQ音乐", "com.tencent.qqmusic"),
     ("网易云音乐", "com.netease.cloudmusic"),
     ("酷狗音乐", "com.kugou.android"),

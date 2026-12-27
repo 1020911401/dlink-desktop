@@ -413,7 +413,8 @@ fn default_map_and_music_cycle_and_persist_in_prefs() {
     h.click(1412.0, 334.0); // 「默认音乐」行
     assert_eq!(h.app.prefs.music_idx, 1);
     assert_eq!(h.app.map_choice().0, "高德地图");
-    assert_eq!(h.app.music_choice().0, "QQ音乐");
+    // 候选顺序：酷我音乐车机版 → 汽水音乐 → QQ音乐 → 网易云音乐 → 酷狗音乐
+    assert_eq!(h.app.music_choice().0, "汽水音乐");
 }
 
 fn touch_event(id: u64, phase: egui::TouchPhase, x: f32, y: f32) -> Event {
