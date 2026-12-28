@@ -178,12 +178,18 @@ pub struct App {
     bg: Vec<(BgKey, egui::TextureHandle)>,
     /// 无卡片的小号底图（切页滑入动画用，只依赖主题+尺寸）
     bg_plain: Option<(PlainKey, egui::TextureHandle)>,
+    /// 待预烘焙的其它页（换主题/换尺寸/换强调色后重新排队；每帧最多烘一页）
+    prebake: Vec<usize>,
+    /// 预烘焙队列对应的 (dark, pw, ph, accent)
+    prebake_key: Option<(bool, u32, u32, u32)>,
     anim_until: f32,
     start: std::time::Instant,
     pub stats: bool,
     stat_frames: u32,
-    stat_t0: std::time::Instant,
+    pub stat_t0: std::time::Instant,
     stat_cpu: f64,
+    /// 帧率实测进行中（Some）时的累计状态；结束打 `[bench]` 日志后清空
+    pub bench: Option<Bench>,
     /// 触摸/鼠标滑动起页：按下时的屏幕坐标
     swipe_start: Option<egui::Pos2>,
     /// 空调面板（零层级弹层）是否打开、打开了多久
@@ -217,10 +223,12 @@ pub struct App {
     multi_touch_seen: bool,
     /// 进程启动时刻（打印冷启动耗时用）
     init_start: std::time::Instant,
+    /// 上一帧的 egui 时间轴（秒），用于算真实帧间隔（替代不可靠的 `stable_dt`）
+    last_time: f64,
     first_frame_logged: bool,
 }
 
-/// 默认应用选择（地图/音乐）+ AI 助手配置
+/// 默认应用选择（地图/音乐）+ AI 助手配置 + 动画帧率
 #[derive(Clone, Debug)]
 pub struct Prefs {
     pub map_idx: usize,
@@ -229,12 +237,24 @@ pub struct Prefs {
     pub ai_base: String,
     pub ai_model: String,
     pub ai_key: String,
+    /// 动画帧率上限（30/60，dlink.conf 的 `anim_fps=`，环境变量 DLINK_ANIM_FPS 可覆盖）
+    pub anim_fps: u64,
+    /// 打开性能统计日志（dlink.conf 的 `stats=1`；车机上没法给 app 进程塞环境变量）
+    pub stats: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
         let a = ai::AiConfig::default();
-        Self { map_idx: 0, music_idx: 0, ai_base: a.base_url, ai_model: a.model, ai_key: a.api_key }
+        Self {
+            map_idx: 0,
+            music_idx: 0,
+            ai_base: a.base_url,
+            ai_model: a.model,
+            ai_key: a.api_key,
+            anim_fps: DEFAULT_ANIM_FPS,
+            stats: false,
+        }
     }
 }
 
@@ -242,23 +262,67 @@ impl Default for Prefs {
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const PREFS_PATH: &str = "/data/user/0/com.dlink.desktop/files/dlink.conf";
 
+/// 解析 dlink.conf 的一行（`key=value`）；纯函数，PC 上可单测。
+fn apply_pref_line(p: &mut Prefs, line: &str) {
+    if let Some((k, v)) = line.split_once('=') {
+        let idx = v.trim().parse::<usize>().unwrap_or(0);
+        match k.trim() {
+            "map" => p.map_idx = idx.min(launcher::MAP_CANDIDATES.len().saturating_sub(1)),
+            "music" => p.music_idx = idx.min(launcher::MUSIC_CANDIDATES.len().saturating_sub(1)),
+            "ai_base" if !v.trim().is_empty() => p.ai_base = v.trim().to_string(),
+            "ai_model" if !v.trim().is_empty() => p.ai_model = v.trim().to_string(),
+            "ai_key" => p.ai_key = v.trim().to_string(),
+            "anim_fps" => {
+                if let Ok(f) = v.trim().parse::<u64>() {
+                    p.anim_fps = clamp_anim_fps(f);
+                }
+            }
+            "stats" => p.stats = matches!(v.trim(), "1" | "true" | "on" | "yes"),
+            _ => {}
+        }
+    }
+}
+
+/// 解析整份 dlink.conf（未知行忽略，缺省值来自 `Prefs::default`）。
+pub fn parse_prefs(text: &str) -> Prefs {
+    let mut p = Prefs::default();
+    for line in text.lines() {
+        apply_pref_line(&mut p, line);
+    }
+    p
+}
+
+/// 序列化 dlink.conf（save_prefs 用；纯函数便于测试）。
+pub fn prefs_to_string(p: &Prefs, accent_rgb: u32, ai_base: &str, ai_model: &str, ai_key: &str) -> String {
+    format!(
+        "map={}\nmusic={}\naccent={:06X}\nai_base={}\nai_model={}\nai_key={}\nanim_fps={}\nstats={}\n",
+        p.map_idx,
+        p.music_idx,
+        accent_rgb,
+        ai_base.trim(),
+        ai_model.trim(),
+        ai_key.trim(),
+        p.anim_fps,
+        if p.stats { 1 } else { 0 }
+    )
+}
+
 fn load_prefs() -> Prefs {
     let mut p = Prefs::default();
     let _ = &mut p; // 非 Android 构建不读文件，避免 unused_mut 警告
     #[cfg(target_os = "android")]
     if let Ok(s) = std::fs::read_to_string(PREFS_PATH) {
-        for line in s.lines() {
-            if let Some((k, v)) = line.split_once('=') {
-                let idx = v.trim().parse::<usize>().unwrap_or(0);
-                match k.trim() {
-                    "map" => p.map_idx = idx.min(launcher::MAP_CANDIDATES.len().saturating_sub(1)),
-                    "music" => p.music_idx = idx.min(launcher::MUSIC_CANDIDATES.len().saturating_sub(1)),
-                    "ai_base" if !v.trim().is_empty() => p.ai_base = v.trim().to_string(),
-                    "ai_model" if !v.trim().is_empty() => p.ai_model = v.trim().to_string(),
-                    "ai_key" => p.ai_key = v.trim().to_string(),
-                    _ => {}
-                }
-            }
+        p = parse_prefs(&s);
+    }
+    // 环境变量覆盖（PC 联调 / 车机上临时 A/B：adb shell setprop 不行，得用 conf 或重装带 env 的启动）
+    if let Ok(f) = std::env::var("DLINK_ANIM_FPS") {
+        if let Ok(n) = f.trim().parse::<u64>() {
+            p.anim_fps = clamp_anim_fps(n);
+        }
+    }
+    if let Ok(s) = std::env::var("DLINK_STATS") {
+        if matches!(s.trim(), "1" | "true" | "on" | "yes") {
+            p.stats = true;
         }
     }
     // PC 联调：DLINK_AI_KEY / DLINK_AI_BASE / DLINK_AI_MODEL 覆盖配置（不用把 key 写进文件）
@@ -307,12 +371,161 @@ fn load_prefs_accent() -> egui::Color32 {
     egui::Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 
-/// 动画帧率上限：车机（Android）30fps，PC 60fps；空闲时降到 1Hz（时钟/数据轮询足够）。
-pub const ANIM_FPS: u64 = if cfg!(target_os = "android") { 30 } else { 60 };
+/// 动画帧率上限默认值：30/60 可在 dlink.conf（`anim_fps=`）或 DLINK_ANIM_FPS 里改；
+/// 默认车机（Android）与 PC 都跑 **60fps** 上限（旧版车机写死 30fps，比迪友系统的 60Hz 动画观感差）。
+/// 空闲时一律降到 1Hz（时钟/数据轮询足够）。
+pub const DEFAULT_ANIM_FPS: u64 = 60;
+pub const MIN_ANIM_FPS: u64 = 15;
+pub const MAX_ANIM_FPS: u64 = 120;
 pub const IDLE_MS: u64 = 1000;
+
+pub fn clamp_anim_fps(v: u64) -> u64 {
+    v.clamp(MIN_ANIM_FPS, MAX_ANIM_FPS)
+}
+
+/// 帧率实测时长（秒）
+pub const BENCH_SECS: f32 = 10.0;
+/// 实测时每页停留（秒）：0.9s 一翻，覆盖滑入动画 + 静止几帧
+pub const BENCH_FLIP_SECS: f32 = 0.9;
+
+/// 帧率实测状态：记录每帧起点间隔（ms）与本帧 update 耗时（ms），结束时出 p50/p95/max。
+pub struct Bench {
+    pub t0: std::time::Instant,
+    last_frame: Option<std::time::Instant>,
+    /// 每帧间隔（ms，从上一帧起点到本帧起点）
+    pub intervals: Vec<f32>,
+    /// 每帧 update 耗时（ms）
+    pub updates: Vec<f32>,
+    next_flip: f32,
+    next_page: usize,
+    started_t: f32,
+}
+
+impl Bench {
+    pub fn new(now: f32) -> Self {
+        Self {
+            t0: std::time::Instant::now(),
+            last_frame: None,
+            intervals: Vec::new(),
+            updates: Vec::new(),
+            next_flip: now + BENCH_FLIP_SECS,
+            next_page: 1,
+            started_t: now,
+        }
+    }
+
+    /// 记一帧的起点时间（返回这帧是否要翻页：`Some(page)`）
+    pub fn on_frame_start(&mut self, now_instant: std::time::Instant, now_t: f32) -> Option<usize> {
+        if let Some(prev) = self.last_frame {
+            self.intervals.push((now_instant - prev).as_secs_f32() * 1000.0);
+        }
+        self.last_frame = Some(now_instant);
+        if now_t >= self.next_flip {
+            let p = self.next_page;
+            self.next_page = (p + 1) % 3;
+            self.next_flip = now_t + BENCH_FLIP_SECS;
+            Some(p)
+        } else {
+            None
+        }
+    }
+
+    /// 本帧 update 结束：记耗时
+    pub fn on_frame_end(&mut self, frame_t0: std::time::Instant) {
+        self.updates.push(frame_t0.elapsed().as_secs_f32() * 1000.0);
+    }
+
+    /// 到点没有（按 App 自己的时钟算，headless 测试可用合成 dt 跑完）
+    pub fn is_done(&self, now_t: f32) -> bool {
+        now_t - self.started_t >= BENCH_SECS
+    }
+}
+
+/// 实测样本的核心数字：(fps, 帧间隔 p95 ms, 卡顿帧数)
+pub fn bench_numbers(intervals: &[f32], target_fps: u64) -> (f32, f32, usize) {
+    if intervals.is_empty() {
+        return (0.0, 0.0, 0);
+    }
+    let mut sorted = intervals.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let avg = sorted.iter().sum::<f32>() / sorted.len() as f32;
+    let fps = if avg > 0.0 { 1000.0 / avg } else { 0.0 };
+    let i95 = (((sorted.len() - 1) as f32) * 0.95).round() as usize;
+    let p95 = sorted[i95.min(sorted.len() - 1)];
+    let budget = 1000.0 / target_fps.max(1) as f32;
+    let drops = sorted.iter().filter(|i| **i > budget * 1.5).count();
+    (fps, p95, drops)
+}
+
+/// 把实测样本算成一行结论（纯函数，便于单测）。
+pub fn bench_summary(intervals: &[f32], updates: &[f32], target_fps: u64) -> String {
+    if intervals.is_empty() {
+        return "[bench] no frames".to_string();
+    }
+    let mut sorted = intervals.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let pick = |p: f32| -> f32 {
+        let i = ((sorted.len() - 1) as f32 * p).round() as usize;
+        sorted[i.min(sorted.len() - 1)]
+    };
+    let avg: f32 = sorted.iter().sum::<f32>() / sorted.len() as f32;
+    let (fps, p95, drops) = bench_numbers(intervals, target_fps);
+    // 最大值出现在第几帧（bench 内帧序号，翻页发生在每 ~0.9s 处 → 30fps≈每 27 帧、60fps≈每 54 帧）
+    let worst_i = intervals
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let worst_u = updates
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let (uavg, umax) = if updates.is_empty() {
+        (0.0, 0.0)
+    } else {
+        (
+            updates.iter().sum::<f32>() / updates.len() as f32,
+            updates.iter().cloned().fold(0.0f32, f32::max),
+        )
+    };
+    format!(
+        "[bench] target={}fps frames={} fps={:.1} interval avg={:.1} p50={:.1} p95={:.1} max={:.1}@f{} ms | update avg={:.2} max={:.2}@f{} ms | drops(>1.5x budget)={}/{}",
+        target_fps,
+        sorted.len(),
+        fps,
+        avg,
+        pick(0.50),
+        p95,
+        sorted[sorted.len() - 1],
+        worst_i,
+        uavg,
+        umax,
+        worst_u,
+        drops,
+        sorted.len()
+    )
+}
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, opts: Opts) -> Self {
+        // 车机 GLES 探针：启动就把实际拿到的 GL 版本/渲染器写日志（`adb logcat | grep "\[dlink\] GL"`）。
+        // egui_glow 会按 SHADING_LANGUAGE_VERSION 自适应 `#version 100`(GLES2) / `#version 300 es`(GLES3)，
+        // eframe 自己也有 OpenGL3.3 → GLES2 → 兼容模式 三级上下文回退，所以这里只记录、不改渲染路径。
+        if let Some(gl) = &cc.gl {
+            use eframe::glow::HasContext as _;
+            let (ver, rend, vend, sl) = unsafe {
+                (
+                    gl.get_parameter_string(eframe::glow::VERSION),
+                    gl.get_parameter_string(eframe::glow::RENDERER),
+                    gl.get_parameter_string(eframe::glow::VENDOR),
+                    gl.get_parameter_string(eframe::glow::SHADING_LANGUAGE_VERSION),
+                )
+            };
+            eprintln!("[dlink] GL version={ver} | renderer={rend} | vendor={vend} | sl={sl}");
+        }
         Self::new_with_ctx(&cc.egui_ctx, opts)
     }
 
@@ -397,12 +610,15 @@ impl App {
             live_cfg,
             bg: Vec::new(),
             bg_plain: None,
+            prebake: Vec::new(),
+            prebake_key: None,
             anim_until: 2.5,
             start: std::time::Instant::now(),
-            stats: std::env::var("DLINK_STATS").is_ok(),
+            stats: std::env::var("DLINK_STATS").is_ok() || prefs.stats,
             stat_frames: 0,
             stat_t0: std::time::Instant::now(),
             stat_cpu: 0.0,
+            bench: None,
             swipe_start: None,
             // DLINK_DEMO_PANEL=1：启动就展开空调面板（截图/调试用）
             ac_panel: std::env::var("DLINK_DEMO_PANEL").is_ok(),
@@ -427,6 +643,7 @@ impl App {
             tf_last: None,
             multi_touch_seen: false,
             init_start,
+            last_time: 0.0,
             first_frame_logged: false,
         }
     }
@@ -504,6 +721,47 @@ impl App {
         is_night(self.now_hms.0)
     }
 
+    /// 已缓存的整页底图张数（预烘焙诊断/测试用）
+    pub fn bg_cache_len(&self) -> usize {
+        self.bg.len()
+    }
+
+    /// 烘焙一页的静态底图并放进 `bg` 缓存（最多 4 张）；已有同 key 则跳过。
+    fn bake_and_cache(
+        &mut self,
+        ctx: &egui::Context,
+        pal: &Palette,
+        page: usize,
+        pw: u32,
+        ph: u32,
+        sw: f32,
+        sh: f32,
+    ) {
+        let key: BgKey = (pal.dark, page, pw, ph, accent_rgb(self.accent));
+        if self.bg.iter().any(|(k, _)| *k == key) {
+            return;
+        }
+        let cards = theme::page_cards(page, pal);
+        let tw = pw.min(2560) as usize;
+        let th = ((ph as f32) * (tw as f32 / pw.max(1) as f32)).round().max(1.0) as usize;
+        let t0 = std::time::Instant::now();
+        let img = theme::bake_scene(pal, tw, th, sw, sh, &cards);
+        if self.stats {
+            eprintln!(
+                "[stats] bake page {} {}x{} in {:.1} ms",
+                page,
+                tw,
+                th,
+                t0.elapsed().as_secs_f32() * 1000.0
+            );
+        }
+        let tex = ctx.load_texture("dl_bg", img, egui::TextureOptions::LINEAR);
+        if self.bg.len() >= 4 {
+            let _ = self.bg.remove(0);
+        }
+        self.bg.push((key, tex));
+    }
+
     pub fn save_prefs(&self) {
         #[cfg(target_os = "android")]
         {
@@ -512,17 +770,36 @@ impl App {
             }
             let _ = std::fs::write(
                 PREFS_PATH,
-                format!(
-                    "map={}\nmusic={}\naccent={:06X}\nai_base={}\nai_model={}\nai_key={}\n",
-                    self.prefs.map_idx,
-                    self.prefs.music_idx,
+                prefs_to_string(
+                    &self.prefs,
                     accent_rgb(self.accent),
-                    self.ai.cfg.base_url.trim(),
-                    self.ai.cfg.model.trim(),
-                    self.ai.cfg.api_key.trim()
+                    &self.ai.cfg.base_url,
+                    &self.ai.cfg.model,
+                    &self.ai.cfg.api_key,
                 ),
             );
         }
+    }
+
+    /// 设定动画帧率上限（30/60/…，clamp 到 15–120），落盘 dlink.conf
+    pub fn set_anim_fps(&mut self, fps: u64) {
+        self.prefs.anim_fps = clamp_anim_fps(fps);
+        self.save_prefs();
+        self.anim_until = self.t + 0.6;
+    }
+
+    /// 设置页按钮：30 ↔ 60 切换
+    pub fn toggle_anim_fps(&mut self) {
+        let next = if self.prefs.anim_fps >= 60 { 30 } else { 60 };
+        self.set_anim_fps(next);
+    }
+
+    /// 开始帧率实测：10 秒自动翻页，结束时打 `[bench]` 日志 + toast
+    pub fn start_bench(&mut self) {
+        self.set_page(0);
+        self.bench = Some(Bench::new(self.t));
+        self.anim_until = self.t + 1.0;
+        self.toast("开始测帧率：10 秒自动翻页，结果写入 logcat");
     }
 
     /// 保存强调色到 dlink.conf（Android），PC 上仅内存生效
@@ -822,11 +1099,26 @@ impl App {
         let ctx = &ctx;
         let frame_t0 = std::time::Instant::now();
         self.frame += 1;
+        // 调试：DLINK_DEMO_BENCH=1 启动后自动跑一轮帧率实测（PC/车机用同一套代码出 [bench] 日志）
+        // 在第 16 帧才起测：前几帧要预烘焙 4 页底图（~35ms/页），不能算进实测样本里
+        if self.frame == 16 && std::env::var("DLINK_DEMO_BENCH").is_ok() {
+            self.start_bench();
+        }
         // 后台线程（AI 请求 / 检查更新）结果轮询（无锁 try_recv）
         self.poll_ai();
         self.poll_update();
         self.poll_link();
-        let raw_dt_in = ctx.input(|i| i.stable_dt);
+        // 帧间隔用 egui 的真实时间轴（`i.time`），不用 `stable_dt`：
+        // 我们走 `request_repaint_after`（延迟重绘 → egui 认为上一帧没要求立即重绘），
+        // egui 会把 `stable_dt` 回退成 `predicted_dt`（≈1/60）→ 30fps 模式 App 时钟只走 0.5×
+        // （实测 30fps 一轮 10s bench 跑了 19.9s 真实时间 / 569 帧；动画、toast 超时同步被拉长）。
+        let now_s = ctx.input(|i| i.time);
+        let raw_dt_in = if self.last_time > 0.0 && now_s > self.last_time {
+            (now_s - self.last_time) as f32
+        } else {
+            1.0 / 60.0
+        };
+        self.last_time = now_s;
         // 休眠/后台回来（息屏、切走再回来）：间隔 > 5s 视为唤醒，清掉残留瞬时状态并立刻全速重绘 1.5s
         let woke = raw_dt_in > 5.0;
         let raw_dt = raw_dt_in.clamp(0.001, 3.0);
@@ -843,7 +1135,13 @@ impl App {
             eprintln!("[dlink] wake after {:.1}s sleep", raw_dt_in);
         }
 
-        // 任何输入都让界面在接下来 1.5 s 内按 ANIM_FPS 动起来
+        // ---- 帧率实测：每帧记间隔，每 BENCH_FLIP_SECS 自动翻页（home → vehicle → apps 循环）
+        let flip = self.bench.as_mut().and_then(|b| b.on_frame_start(frame_t0, self.t));
+        if let Some(p) = flip {
+            self.set_page(p);
+        }
+
+        // 任何输入都让界面在接下来 1.5 s 内按 anim_fps 动起来
         let touched = ctx.input(|i| {
             i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released() || !i.events.is_empty()
         });
@@ -884,6 +1182,7 @@ impl App {
             || self.ai.busy
             || self.link.busy
             || self.link.guide_open
+            || self.bench.is_some()
             || self.upd.state == crate::update::UpdState::Checking;
         if animating && self.v.ac.on {
             self.fan_angle += dt * (1.2 + self.v.ac.fan as f32 * 0.9);
@@ -1019,7 +1318,8 @@ impl App {
             || self.toast.is_some()
             || self.apps_opened.is_some()
             || self.page_t < 0.8
-            || self.t < self.anim_until;
+            || self.t < self.anim_until
+            || self.bench.is_some();
         self.pal = theme::resolve_palette(self.theme_mode, self.is_night()).with_accent(self.accent);
 
         let pal = self.pal;
@@ -1037,18 +1337,7 @@ impl App {
         let live_cards = std::env::var("DLINK_LIVE_CARDS").is_ok();
         let cards = if live_cards { Vec::new() } else { theme::page_cards(self.page, &pal) };
         if need_bake {
-            let tw = pw.min(2560) as usize;
-            let th = ((ph as f32) * (tw as f32 / pw.max(1) as f32)).round().max(1.0) as usize;
-            let t0 = std::time::Instant::now();
-            let img = theme::bake_scene(&pal, tw, th, screen.width(), screen.height(), &cards);
-            if self.stats {
-                eprintln!("[stats] bake page {} {}x{} in {:.1} ms", self.page, tw, th, t0.elapsed().as_secs_f32() * 1000.0);
-            }
-            let tex = ctx.load_texture("dl_bg", img, egui::TextureOptions::LINEAR);
-            if self.bg.len() >= 4 {
-                let _ = self.bg.remove(0);
-            }
-            self.bg.push((key, tex));
+            self.bake_and_cache(ctx, &pal, self.page, pw, ph, screen.width(), screen.height());
             // 烘焙这一帧会明显超时（长帧），把切页动画计时归零，滑入动画从下一帧重新开始、不被长帧吞掉
             if self.page_t < 0.28 {
                 self.page_t = 0.0;
@@ -1059,6 +1348,28 @@ impl App {
         let tr = (self.page_t / 0.28).clamp(0.0, 1.0);
         let dx = if tr < 1.0 { self.page_dir * 72.0 * (1.0 - theme::ease_out_cubic(tr)) } else { 0.0 };
         let sliding = dx.abs() > 0.01;
+
+        // 预烘焙其它页：首帧之后每帧最多烘一页（换主题/尺寸/强调色时自动重新排队），
+        // 这样首次翻页不会在翻页那一帧现烘（PC 实测翻页帧 update 55ms / 帧间隔 196ms 的尖峰就是它）。
+        if !live_cards {
+            let pkey4 = (pal.dark, pw, ph, accent_rgb(self.accent));
+            if self.prebake_key != Some(pkey4) {
+                self.prebake_key = Some(pkey4);
+                self.prebake = (0..4).filter(|p| *p != self.page).collect();
+            }
+            if !sliding && self.frame > 1 {
+                // 先预热切页用的无卡片小图（640x360），再逐帧烘一页整页底图
+                let pkey: PlainKey = (pal.dark, pw, ph, accent_rgb(self.accent));
+                if self.bg_plain.as_ref().map(|(k, _)| *k != pkey).unwrap_or(true) {
+                    let img = theme::bake_scene(&pal, 640, 360, screen.width(), screen.height(), &[]);
+                    let tex = ctx.load_texture("dl_bg_plain", img, egui::TextureOptions::LINEAR);
+                    self.bg_plain = Some((pkey, tex));
+                }
+                if let Some(p) = self.prebake.pop() {
+                    self.bake_and_cache(ctx, &pal, p, pw, ph, screen.width(), screen.height());
+                }
+            }
+        }
 
         let mut cv = cv;
         if sliding {
@@ -1174,10 +1485,11 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
-        // ---- 帧调度：动画 30fps(车机)/60fps(PC)，静止时 1Hz ----
+        // ---- 帧调度：动画按 anim_fps（dlink.conf 可调，默认 60），静止时 1Hz ----
         // 不再无条件 request_repaint()——车机空闲时几乎不耗 CPU/GPU。
+        let anim_fps = self.prefs.anim_fps.max(1);
         if animating {
-            ctx.request_repaint_after(std::time::Duration::from_millis(1000 / ANIM_FPS));
+            ctx.request_repaint_after(std::time::Duration::from_millis(1000 / anim_fps));
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(IDLE_MS));
         }
@@ -1194,15 +1506,31 @@ impl App {
             let el = self.stat_t0.elapsed().as_secs_f64();
             if el >= 5.0 {
                 eprintln!(
-                    "[stats] {:.1} fps | update {:.2} ms/frame | animating={} | frame #{}",
+                    "[stats] {:.1} fps | update {:.2} ms/frame | animating={} | target={}fps | frame #{}",
                     self.stat_frames as f64 / el,
                     self.stat_cpu * 1000.0 / self.stat_frames.max(1) as f64,
                     animating,
+                    anim_fps,
                     self.frame
                 );
                 self.stat_frames = 0;
                 self.stat_cpu = 0.0;
                 self.stat_t0 = std::time::Instant::now();
+            }
+        }
+        // ---- 帧率实测收尾：到 10 秒打一行 [bench] + toast ----
+        let bench_done = if let Some(b) = self.bench.as_mut() {
+            b.on_frame_end(frame_t0);
+            b.is_done(self.t)
+        } else {
+            false
+        };
+        if bench_done {
+            if let Some(b) = self.bench.take() {
+                let target = self.prefs.anim_fps;
+                eprintln!("{}", bench_summary(&b.intervals, &b.updates, target));
+                let (fps, p95, drops) = bench_numbers(&b.intervals, target);
+                self.toast(format!("测帧率完成：{fps:.1} fps · p95 {p95:.1} ms · 卡顿 {drops} 帧（详情 logcat）"));
             }
         }
     }

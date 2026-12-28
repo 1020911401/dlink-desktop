@@ -167,6 +167,33 @@ pub fn draw(ui: &mut egui::Ui, cv: &Cv, app: &mut App) {
             app.open_guide();
         }
     }
+    // 动画帧率上限：30 ↔ 60 切换（写 dlink.conf 的 anim_fps=，空闲仍是 1Hz）
+    {
+        let r = dr(766.0, 602.0, 126.0, 46.0);
+        let resp = hit(ui, cv, r, "src_fps");
+        let hn = theme::anim_bool(cv, resp.id.with("h"), resp.hovered(), 0.12);
+        cv.fill(r, 23.0, mix(pal.chip_bg(), pal.card_hi, hn));
+        cv.stroke(r, 23.0, with_alpha(pal.accent, 0.5), 1.0);
+        cv.text(r.center().x, r.center().y - 1.0, Align2::CENTER_CENTER, &format!("帧率 {}", app.prefs.anim_fps), 16.0, false, pal.text);
+        if resp.clicked() {
+            app.toggle_anim_fps();
+            let f = app.prefs.anim_fps;
+            app.toast(format!("动画帧率上限：{f} fps（空闲仍 1Hz）"));
+        }
+    }
+    // 帧率实测：10 秒自动翻页，结束打 `[bench]` 日志 + toast（车机上用 logcat 取）
+    {
+        let r = dr(756.0, 649.0, 136.0, 40.0);
+        let resp = hit(ui, cv, r, "src_bench");
+        let hn = theme::anim_bool(cv, resp.id.with("h"), resp.hovered(), 0.12);
+        let running = app.bench.is_some();
+        cv.fill(r, 20.0, if running { pal.accent } else { mix(pal.chip_bg(), pal.card_hi, hn) });
+        cv.stroke(r, 20.0, if running { with_alpha(Color32::WHITE, 0.35) } else { pal.card_stroke }, 1.0);
+        cv.text(r.center().x, r.center().y - 1.0, Align2::CENTER_CENTER, if running { "测帧率中…" } else { "测帧率 10s" }, 14.5, false, if running { Color32::WHITE } else { pal.text2 });
+        if resp.clicked() && !running {
+            app.start_bench();
+        }
+    }
     let note = if app.read_only_source() && !app.src.online() {
         "未连上车机信号：车机 adb shell 里启动 dlink-bridge（127.0.0.1:45678），再点「车机信号」重连"
     } else if app.read_only_source() {
@@ -175,9 +202,9 @@ pub fn draw(ui: &mut egui::Ui, cv: &Cv, app: &mut App) {
         "本地模拟：行驶循环 / 充电 / 空调 / 车门均可用鼠标与键盘操作"
     };
     if let Some((msg, ok)) = &app.link.result {
-        cv.text_fit(68.0, 670.0, Align2::LEFT_CENTER, msg, 13.5, false, if *ok { pal.text2 } else { pal.warn }, 824.0);
+        cv.text_fit(68.0, 670.0, Align2::LEFT_CENTER, msg, 13.5, false, if *ok { pal.text2 } else { pal.warn }, 676.0);
     } else {
-        cv.text_fit(68.0, 670.0, Align2::LEFT_CENTER, note, 13.5, false, pal.text3, 824.0);
+        cv.text_fit(68.0, 670.0, Align2::LEFT_CENTER, note, 13.5, false, pal.text3, 676.0);
     }
 
     // ================= 保电设置（DM-i 能量管理） =================

@@ -29,6 +29,10 @@ APKSIGNER_JAR = BT / "lib" / "apksigner.jar"
 ANDROID_JAR = TOOLCHAIN / "platform28" / "android-9" / "android.jar"
 JAVA = JDK / "bin" / "java.exe"
 KEYTOOL = JDK / "bin" / "keytool.exe"
+# 资源（图标）与 strip：aapt2 compile 用 android/res，NDK llvm-strip 给 .so 瘦身
+RES_DIR = ROOT / "android" / "res"
+LLVM_STRIP = Path("D:/android/android-ndk-r27c/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-strip.exe")
+KS_PASS = os.environ.get("DLINK_KS_PASS", "android")  # 可用环境变量覆盖 keystore 口令
 
 MANIFEST = """<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -41,6 +45,7 @@ MANIFEST = """<?xml version="1.0" encoding="utf-8"?>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <application
         android:label="DiLink桌面"
+        android:icon="@mipmap/ic_launcher"
         android:hasCode="false"
         android:extractNativeLibs="true"
         android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
@@ -112,17 +117,37 @@ def main() -> None:
     manifest = build / "AndroidManifest.xml"
     manifest.write_text(MANIFEST.replace("__HOME_FILTER__", HOME_FILTER if args.home else ""), encoding="utf-8")
 
-    # 1) manifest -> 基础 APK
+    # 0) 图标等资源（aapt2 compile → 再做 link；没有 android/res 就跳过）
+    res_zip = None
+    if RES_DIR.is_dir():
+        res_zip = build / "res.zip"
+        res_zip.unlink(missing_ok=True)
+        run([AAPT2, "compile", "--dir", RES_DIR, "-o", res_zip], "aapt2 compile（图标资源）")
+
+    # 0.5) .so 瘦身（未 strip 的 21 MB → ~13.5 MB；不压缩存储以支持 extractNativeLibs）
+    lib_use = lib
+    if LLVM_STRIP.exists():
+        lib_use = build / "libdlink_desktop.stripped.so"
+        shutil.copyfile(lib, lib_use)
+        run([LLVM_STRIP, "--strip-unneeded", lib_use], "llvm-strip --strip-unneeded")
+        print(f"  .so {lib.stat().st_size/1e6:.2f} MB -> {lib_use.stat().st_size/1e6:.2f} MB")
+    else:
+        print("  (跳过 strip：没找到 NDK llvm-strip)")
+
+    # 1) manifest (+资源) -> 基础 APK
     base = build / "base.apk"
     base.unlink(missing_ok=True)
-    run([AAPT2, "link", "-o", base, "-I", ANDROID_JAR, "--manifest", manifest,
-         "--min-sdk-version", "28", "--target-sdk-version", "28"], "aapt2 link (AndroidManifest + android.jar)")
+    link_cmd = [AAPT2, "link", "-o", base, "-I", ANDROID_JAR, "--manifest", manifest,
+                "--min-sdk-version", "28", "--target-sdk-version", "28"]
+    if res_zip is not None and res_zip.exists():
+        link_cmd += ["-R", res_zip, "--auto-add-overlay"]
+    run(link_cmd, "aapt2 link (AndroidManifest + android.jar + res)")
 
     # 2) 塞入 native lib
     staged = build / "stage.apk"
     shutil.copyfile(base, staged)
     with zipfile.ZipFile(staged, "a") as zf:
-        zf.write(lib, "lib/arm64-v8a/libdlink_desktop.so")
+        zf.write(lib_use, "lib/arm64-v8a/libdlink_desktop.so")
     print("  -> added lib/arm64-v8a/libdlink_desktop.so")
 
     # 3) zipalign
@@ -133,13 +158,13 @@ def main() -> None:
     if not ks.exists():
         run([KEYTOOL, "-genkeypair", "-keystore", ks, "-alias", "dlink",
              "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000",
-             "-storepass", "android", "-keypass", "android",
+             "-storepass", KS_PASS, "-keypass", KS_PASS,
              "-dname", "CN=DiLink Desktop,O=Personal,C=CN"], "keytool 生成自签名 keystore")
 
     # 5) 签名
     out.unlink(missing_ok=True)
-    run([JAVA, "-jar", APKSIGNER_JAR, "sign", "--ks", ks, "--ks-pass", "pass:android",
-         "--key-pass", "pass:android", "--out", out, aligned], "apksigner sign")
+    run([JAVA, "-jar", APKSIGNER_JAR, "sign", "--ks", ks, "--ks-pass", f"pass:{KS_PASS}",
+         "--key-pass", f"pass:{KS_PASS}", "--out", out, aligned], "apksigner sign")
 
     # 6) 校验
     v = run([JAVA, "-jar", APKSIGNER_JAR, "verify", "--verbose", "--print-certs", out], "apksigner verify")

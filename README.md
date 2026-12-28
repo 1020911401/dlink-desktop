@@ -278,14 +278,20 @@ APK 内 UI 若显示「车桥未连接」：进「应用 → 桌面设置 → �
 | Toast | 上滑 16 单位 + 淡入（0.2s 缓出），淡出 0.35s |
 | 指针 | 悬停交互区手型光标 |
 
-调试：`DLINK_DEMO_SWIPE=<帧号>` 在第 N 帧自动翻页（截切页动效，见 `shots/transition-slide.png`）；`DLINK_STATS=1` 看 fps/bake 耗时。
+调试：`DLINK_DEMO_SWIPE=<帧号>` 在第 N 帧自动翻页（截切页动效，见 `shots/transition-slide.png`）；`DLINK_STATS=1` 看 fps/bake 耗时；`DLINK_DEMO_BENCH=1` 启动后在第 16 帧自动跑一轮 10s 帧率实测（结束打一行 `[bench]`）。
+
+**动画帧率上限**：`dlink.conf` 的 `anim_fps=30|60`（或环境变量 `DLINK_ANIM_FPS`，默认 **60**，clamp 到 15–120；空闲一律 1Hz）。设置页「数据源」卡片里有 `帧率 60`（30↔60 切换，落盘 `dlink.conf`）和 `测帧率 10s` 按钮（自动翻页 10 秒 → 打 `[bench]` 日志 + toast 结果）。
+`[bench]` 行格式：`target=60fps frames=577 fps=57.8 interval avg/p50/p95/max=…@f<帧号> ms | update avg/max ms | drops(>1.5x budget)=x/n`——`@f<帧号>` 是全场最大帧间隔/最大 update 耗时发生在 bench 内第几帧（翻页约每 0.9s 一次：60fps≈每 54 帧、30fps≈每 27 帧，可据此判断尖峰是不是翻页烘焙）。
 
 ## 性能优化（面向 22 款宋 Pro 车机）
 
 | 项 | 做法 | 实测（PC，release 1920×1080） |
 |---|---|---|
-| 空闲不再 60fps 空转 | 有输入/过渡/toast 时按 `ANIM_FPS`（车机 30 / PC 60）重绘，空闲 1Hz；`DLINK_STATS=1` 打点 | 空闲 `1.0 fps │ update 0.45 ms/frame`；动画态 `57.7 fps │ update 0.39 ms/frame` |
-| 静态底图烘焙 | 渐变 + 光晕 + **本页所有卡片底板/描边/阴影 + Dock** 烘成一张纹理（`theme::bake_scene` / `page_cards`），每帧 1 个 quad；`cv.card()` 遇到已烘焙矩形自动跳过 | 翻页烘焙一次：**32–38 ms**（`bake.bg` 8–9 ms + `bake.full` 24–27 ms，原 118 ms）；首帧 `init+first frame 60–70 ms`（原 148 ms） |
+| 空闲不再 60fps 空转 | 有输入/过渡/toast 时按动画帧率上限重绘（`anim_fps` 默认 **60**，30/60 可切换；空闲 1Hz）；`DLINK_STATS=1` 打点 | 空闲 `1.0 fps │ update 0.45 ms/frame`；60fps `[bench] 57.8 fps │ interval p50 17.0 / p95 19.2 / max 26.0 ms │ update avg 0.46 / max 9.95 ms │ drops 1/577`；30fps `29.0 fps │ p50 34.0 / p95 37.0 / max 43.1 ms │ update max 9.35 ms │ drops 0/289` |
+| 帧时钟用真实 dt | `raw_dt` 取 `egui::InputState::time` 差值，不用 `stable_dt`（走 `request_repaint_after` 时 egui 会让 `stable_dt` 回退成 `predicted_dt≈1/60` → 30fps 下 App 时钟 0.5×） | 修复前 30fps 一轮 10s `[bench]` 跑 569 帧/19.9s；修复后 289 帧/9.4s。回归测试 `app_clock_follows_real_dt_at_30fps` |
+| 4 页底图预烘焙 | 启动第 2 帧起每帧最多烘 1 页（`prebake` 队列 + `bake_and_cache`，顺带预热 640×360 滑入底图），换主题/尺寸/强调色自动重排 | 翻页帧尖峰消失：`update max` 55 ms → 9–10 ms、`max interval` 196–225 ms → 26–43 ms、`drops` 4–5 → 0–1 |
+| 静态底图烘焙 | 渐变 + 光晕 + **本页所有卡片底板/描边/阴影 + Dock** 烘成一张纹理（`theme::bake_scene` / `page_cards`），每帧 1 个 quad；`cv.card()` 遇到已烘焙矩形自动跳过 | 单页烘焙 **32–38 ms**（`bake.bg` 8–9 ms + `bake.full` 24–27 ms）；首帧 `init+first frame 60–70 ms`（原 148 ms）；4 页在启动后 ~0.3s 内预烘完 |
+| GL 探针 | 启动打印 `[dlink] GL version=… │ renderer=… │ vendor=… │ sl=…`（`cc.gl`）；egui_glow 按 GLSL 版本自适应 `#version 100`(GLES2) / `#version 300 es`(GLES3)，eframe 自带 OpenGL3.3 → GLES2 → 兼容模式三级上下文回退 | PC：`version=3.3.0 NVIDIA 472.12 … sl=3.30`；车机待测 |
 | 烘焙算法 | 背景 1/2 分辨率**按行带并行**；全分辨率用**可分离双线性**（先垂直插值 `lw` 个值、再水平插值，每像素 2 读 1 插值），卡片 SDF 与 `Color32` 输出在同一遍完成（不再分配 24 MB f32 缓冲 + 单独转换 pass）；`DLINK_STATS=1` 打印 `bake.bg` / `bake.full` | 总内存 working set 92.6 MB（峰值 93.0 MB） |
 | 单 pass | `max_passes = 1`（全自绘界面不需要二遍布局） | — |
 | 细分减量 | 弧段 0.16 rad、图标弧 16 段、`line_smooth` 1 遍、阴影 4 层 | — |
@@ -321,15 +327,19 @@ APK 内 UI 若显示「车桥未连接」：进「应用 → 桌面设置 → �
 2. **写车控**：`BYDAUTO_*_GET/SET` 是 **signature 级权限**，第三方签名无法获得；可行路线：
    `BydPermissionContext`（ContextWrapper）包装后调 SDK getter（需 `bydauto-openapi.jar` 编译期依赖）、
    或 shell 身份 `service call`/`HelperDaemon`、或 root。本仓库 `ControlCommand` 目前只在 `MockSource` 生效。
-3. **Android 打包**：eframe 支持 Android（`android-activity`），但本机没有 NDK/SDK，未做；
-   要在车机上作为 launcher 需声明 `HOME` intent-filter，并把应用列表点击改为 `Intent` 启动。
+3. **Android 打包（已打通，无 Gradle）**：`cargo build -p dlink-desktop --release --target aarch64-linux-android --features android`
+   → `python scripts/build_apk.py`（`--home` 出可设默认桌面的 `dist/dlink-desktop-home.apk`）。脚本流程：`aapt2 compile android/res`
+   （图标由 `python scripts/make_icon.py` 生成：自适应前景 + 传统各密度 PNG + `#0A84FF` 背景）→ `aapt2 link` → zip 追加
+   `lib/arm64-v8a/libdlink_desktop.so`（先 `llvm-strip --strip-unneeded`，**21.0 → 13.5 MB**）→ `zipalign -p 4` → `apksigner`（keystore 口令可用 `DLINK_KS_PASS` 覆盖，默认 `android`）。
+   产物 APK ≈ **13.3 MB**（原 20.6 MB）。应用列表点击已走 `Intent` 启动；HOME 变体声明 `HOME/DEFAULT` intent-filter。
 4. **麦克风/状态栏等** 在 Android 端可由 egui 窗口层之外的系统层处理，本原型未覆盖。
 
 ## 测试
 
 ```
-cargo test            # 仓库根目录：57 个测试
+cargo test --workspace                        # 67 个测试（fps_bench 10 / ui_logic 24 / ai_update 8 / link 7 / signals 15 …）
 cargo test -p dlink-desktop --test ui_logic   # 24 个 headless 交互逻辑测试
+cargo test -p dlink-desktop --test fps_bench  # 10 个：prefs 解析/帧率配置/bench 统计/30fps 时钟/预烘焙
 ```
 
 - 单元：地址表、Parcel 解析（int/float/异常）、模拟行驶耗电、充电升 SOC、空调限幅
