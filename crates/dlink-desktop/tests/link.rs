@@ -195,3 +195,32 @@ fn guide_button_opens_permission_guide_and_esc_closes() {
     step(&ctx, &mut app, &mut t, vec![]);
     assert!(!app.link.guide_open, "Esc 应关闭权限引导");
 }
+
+fn click_xy(ctx: &egui::Context, app: &mut App, t: &mut f64, x: f32, y: f32) {
+    let p = Pos2::new(x, y);
+    step(ctx, app, t, vec![Event::PointerMoved(p)]);
+    step(ctx, app, t, vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+    step(ctx, app, t, vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+    step(ctx, app, t, vec![]);
+}
+
+#[test]
+fn default_home_buttons_clickable_and_pc_state_unknown() {
+    let (ctx, mut app, mut t) = mk_app();
+    for _ in 0..30 {
+        step(&ctx, &mut app, &mut t, vec![]);
+    }
+    // PC 上读不到默认桌面状态
+    assert_eq!(app.home_default, None);
+    // 「设为默认桌面」(964..1174, 398..448) 中心 (1069, 423)
+    click_xy(&ctx, &mut app, &mut t, 1069.0, 423.0);
+    let toast = app.toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
+    assert!(!toast.is_empty(), "点设为默认桌面应有提示");
+    // 「取消默认桌面」(1186..1396, 398..448) 中心 (1291, 423)
+    app.toast = None;
+    click_xy(&ctx, &mut app, &mut t, 1291.0, 423.0);
+    let toast2 = app.toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
+    assert!(!toast2.is_empty(), "点取消默认桌面应有提示");
+    assert_eq!(app.home_default, None);
+    assert!(dlink_signals::byd::Protocol::Can.as_str() == "CAN");
+}

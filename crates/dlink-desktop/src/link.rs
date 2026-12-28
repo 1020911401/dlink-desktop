@@ -175,7 +175,8 @@ pub fn guide_panel(ui: &mut egui::Ui, cv: &crate::theme::Cv, app: &mut App) {
         cv.wrap(522.0, y, 900.0, text, 16.0, false, pal.text);
     }
 
-    cv.text_fit(474.0, 690.0, Align2::LEFT_CENTER, "为什么不能一键授权：BYDAUTO_*_GET 是 BYD 签名级权限，只有系统/签名应用能拿；shell（adb）身份可读但需要上面第 2、3 步。", 13.5, false, pal.text3, 970.0);
+    cv.text_fit(474.0, 674.0, Align2::LEFT_CENTER, "为什么不能一键授权：BYDAUTO_*_GET 是 BYD 签名级权限，只有系统/签名应用能拿；shell（adb）身份可读但需要上面第 2、3 步。", 13.5, false, pal.text3, 970.0);
+    cv.text_fit(474.0, 702.0, Align2::LEFT_CENTER, "另：在 设置 → 默认应用 → 主屏幕 里选本应用（HOME 变体）后原生桌面不再启动；BYD 自带的底部控制条是系统窗口，第三方桌面无法隐藏。", 13.5, false, pal.text3, 970.0);
 
     // 按钮行
     let btns: [(&str, f32, f32); 4] = [

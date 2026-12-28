@@ -125,6 +125,46 @@ pub fn launch_dialer() -> bool {
     }
 }
 
+/// 打开系统「默认应用 → 主屏幕」选择页（让用户把本应用设为默认桌面；app 不能自己设）
+pub fn open_home_settings() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        if jni_impl::open_settings("android.settings.HOME_SETTINGS", None) {
+            true
+        } else {
+            jni_impl::open_settings("android.settings.MANAGE_DEFAULT_APPS_SETTINGS", None)
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}
+
+/// 当前默认主屏幕是不是本应用（resolveActivity(ACTION_MAIN + CATEGORY_HOME) 的包名对比）。PC → None
+pub fn is_default_home() -> Option<bool> {
+    #[cfg(target_os = "android")]
+    {
+        jni_impl::is_default_home()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
+/// 取消本应用的「默认主屏幕」偏好（clearPackagePreferredActivities）；Android 10+ 可能无效，之后应打开系统选择页
+pub fn clear_home_default() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        jni_impl::clear_home_default()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}
+
 /// 打开系统「开发者选项」页面（引导开启 USB/无线调试）
 pub fn open_developer_settings() -> bool {
     #[cfg(target_os = "android")]
@@ -431,6 +471,41 @@ mod jni_impl {
                 Some(v != 0)
             }
         })
+    }
+
+    /// 默认主屏幕是否本应用：resolveActivity(ACTION_MAIN + CATEGORY_HOME, MATCH_DEFAULT_ONLY)
+    pub fn is_default_home() -> Option<bool> {
+        with_activity(|env, activity| {
+            let pm = env.call_method(activity, "getPackageManager", "()Landroid/content/pm/PackageManager;", &[]).ok()?.l().ok()?;
+            let jact = env.new_string("android.intent.action.MAIN").ok()?;
+            let intent = env.new_object("android/content/Intent", "(Ljava/lang/String;)V", &[JValue::Object(&JObject::from(jact))]).ok()?;
+            let cat = env.new_string("android.intent.category.HOME").ok()?;
+            env.call_method(&intent, "addCategory", "(Ljava/lang/String;)Landroid/content/Intent;", &[JValue::Object(&JObject::from(cat))]).ok()?;
+            let ri = env
+                .call_method(&pm, "resolveActivity", "(Landroid/content/Intent;I)Landroid/content/pm/ResolveInfo;", &[JValue::Object(&intent), JValue::Int(0x0001_0000)])
+                .ok()?
+                .l()
+                .ok()?;
+            if ri.as_raw().is_null() {
+                return Some(false);
+            }
+            let ai = env.get_field(&ri, "activityInfo", "Landroid/content/pm/ActivityInfo;").ok()?.l().ok()?;
+            let pkg_obj = env.get_field(&ai, "packageName", "Ljava/lang/String;").ok()?.l().ok()?;
+            let js = jni::objects::JString::from(pkg_obj);
+            let name: String = env.get_string(&js).ok()?.into();
+            Some(name == "com.dlink.desktop")
+        })
+    }
+
+    /// clearPackagePreferredActivities("com.dlink.desktop")：把本应用的默认主屏幕偏好清掉
+    pub fn clear_home_default() -> bool {
+        with_activity(|env, activity| {
+            let pm = env.call_method(activity, "getPackageManager", "()Landroid/content/pm/PackageManager;", &[]).ok()?.l().ok()?;
+            let jpkg = env.new_string("com.dlink.desktop").ok()?;
+            let r = env.call_method(&pm, "clearPackagePreferredActivities", "(Ljava/lang/String;)V", &[JValue::Object(&JObject::from(jpkg))]);
+            Some(r.is_ok())
+        })
+        .unwrap_or(false)
     }
 
     /// Intent ACTION_VIEW + Uri.parse(url) → 系统浏览器/下载器（用于打开新版 APK 下载链接）

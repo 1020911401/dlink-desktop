@@ -281,7 +281,7 @@ pub fn draw(ui: &mut egui::Ui, cv: &Cv, app: &mut App) {
         ("默认音乐", format!("{music_name} ›"), "def_music"),
     ];
     for (i, (label, value, id)) in rows.iter().enumerate() {
-        let y = 272.0 + i as f32 * 62.0;
+        let y = 258.0 + i as f32 * 60.0;
         let r = dr(964.0, y - 24.0, 896.0, 48.0);
         let resp = hit(ui, cv, r, *id);
         let hn = theme::anim_bool(cv, resp.id.with("h"), resp.hovered(), 0.12);
@@ -298,9 +298,34 @@ pub fn draw(ui: &mut egui::Ui, cv: &Cv, app: &mut App) {
             }
         }
     }
-    cv.text(984.0, 392.0, Align2::LEFT_CENTER, "点一下可在已安装的应用里循环切换；桌面 Dock 的导航 / 音乐 与应用页磁贴都会用它", 14.0, false, pal.text3);
-    cv.text(984.0, 420.0, Align2::LEFT_CENTER, "设为默认桌面后：开机和按 HOME 键都会回到这个桌面", 14.0, false, pal.text3);
-    cv.text(984.0, 448.0, Align2::LEFT_CENTER, &format!("DiLink 5.0 风格桌面 · 宋 Pro 2022 · 版本 {}", env!("CARGO_PKG_VERSION")), 13.5, false, pal.text3);
+    cv.text(984.0, 372.0, Align2::LEFT_CENTER, "点一下可在已安装的应用里循环切换；桌面 Dock 的导航 / 音乐 与应用页磁贴都会用它", 14.0, false, pal.text3);
+    // 默认桌面（HOME）：app 不能自己设/取消，按钮打开系统「主屏幕」选择页 + 清偏好
+    for (i, (label, id)) in [("设为默认桌面", "st_home_set"), ("取消默认桌面", "st_home_clear")].iter().enumerate() {
+        let r = dr(964.0 + i as f32 * 222.0, 398.0, 210.0, 50.0);
+        let resp = hit(ui, cv, r, *id);
+        let hn = theme::anim_bool(cv, resp.id.with("h"), resp.hovered(), 0.12);
+        if i == 0 {
+            cv.fill(r, 25.0, mix(pal.accent, Color32::WHITE, 0.14 * hn));
+            cv.text(r.center().x, r.center().y - 1.0, Align2::CENTER_CENTER, *label, 16.0, true, Color32::WHITE);
+        } else {
+            cv.fill(r, 25.0, mix(pal.chip_bg(), pal.card_hi, hn));
+            cv.stroke(r, 25.0, pal.card_stroke, 1.0);
+            cv.text(r.center().x, r.center().y - 1.0, Align2::CENTER_CENTER, *label, 16.0, false, pal.text2);
+        }
+        if resp.clicked() {
+            if i == 0 {
+                app.set_default_home();
+            } else {
+                app.clear_default_home();
+            }
+        }
+    }
+    let (home_txt, home_col) = match app.home_default {
+        Some(true) => ("当前默认桌面：本应用", pal.good),
+        Some(false) => ("当前默认桌面：其他 / 未选", pal.warn),
+        None => ("当前默认桌面：未检测（PC）", pal.text3),
+    };
+    cv.text(1416.0, 423.0, Align2::LEFT_CENTER, home_txt, 13.5, false, home_col);
 
     // ================= 近 7 天能耗 =================
     let c4 = dr(944.0, 490.0, 936.0, 300.0);

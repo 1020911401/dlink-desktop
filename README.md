@@ -202,7 +202,7 @@ APK 内 UI 若显示「车桥未连接」：进「应用 → 桌面设置 → �
 | 外观 | 主题三态（深色/浅色/自动）、6 个强调色预设 + 「自定义」（12 色相 × 鲜艳/柔和，点色块立即生效，写 `dlink.conf` 的 `accent=`） |
 | 数据源 | 演示模拟 / 车机信号切换 + 「应用内直连」+ 状态行（模拟时显示「模拟中」，车机时显示在线/离线） |
 | 保电设置 | 智能/强制保电、目标 SOC 25–70%（−/＋ 5% 步进，另有可点/可拖的滑条，拖动时每档只下发一次指令） |
-| 默认应用 | 默认地图 / 默认音乐 循环切换（Dock 与磁贴共用） |
+| 默认应用 | 默认地图 / 默认音乐 循环切换（Dock 与磁贴共用）+ 「设为默认桌面」/「取消默认桌面」+ 当前默认桌面状态 |
 | 近 7 天能耗 | 7 根柱 + 今日高亮和「今天」标注、日均虚线 + 表头「日均 x.x」 |
 
 ### 应用内直连车机数据（`link.rs`）
@@ -224,6 +224,8 @@ APK 内 UI 若显示「车桥未连接」：进「应用 → 桌面设置 → �
 | 「本应用详情」 | JNI `Intent(android.settings.APPLICATION_DETAILS_SETTINGS, data=package:com.dlink.desktop)`（权限/默认桌面都在这里） |
 | 「重新检测」 | 重新读两个开关；「关闭」/Esc/点遮罩关闭 |
 | 步骤 | 1 开开发者选项（连点版本号 7 次）→ 2 开 USB/无线调试 → 3 手机 Termux 跑 `phone_install_car.sh`（shell 身份起 dlink-bridge）→ 4 回来点「车机信号」看右上角「车桥 · CAN · 本机」绿点 |
+
+**默认桌面（HOME）**：`launcher::open_home_settings()`（`Intent android.settings.HOME_SETTINGS`，失败退 `MANAGE_DEFAULT_APPS_SETTINGS`）打开系统「主屏幕」选择页——app 不能自己把自己设成默认 HOME；`is_default_home()` 用 `PackageManager.resolveActivity(ACTION_MAIN + CATEGORY_HOME)` 比包名显示「当前默认桌面：本应用 / 其他」；「取消默认桌面」先 `clearPackagePreferredActivities("com.dlink.desktop")` 再打开选择页让用户改选（Android 10+ 该 API 可能失效，此时仅打开选择页）。原生桌面在设为 HOME 后不再启动，但 **BYD 自带的底部控制条属于系统窗口，第三方桌面无法隐藏**（全屏 immersive 只隐藏 AOSP 状态栏/导航栏）。
 
 **为什么不「一键授权」**：`BYDAUTO_*_GET` 是 BYD 签名级权限，只能 BYD 签名/系统应用拿到；普通 app 既不能 `requestPermissions` 也不能 SELinux 绕过。能做的只有把系统开关状态读出来 + 把用户送到对应系统设置页。`DLINK_DEMO_GUIDE=1` 启动即开弹层（截图 `shots/permission-guide.png`）。
 
@@ -325,7 +327,7 @@ APK 内 UI 若显示「车桥未连接」：进「应用 → 桌面设置 → �
 ## 测试
 
 ```
-cargo test            # 仓库根目录：55 个测试
+cargo test            # 仓库根目录：56 个测试
 cargo test -p dlink-desktop --test ui_logic   # 24 个 headless 交互逻辑测试
 ```
 
@@ -342,7 +344,7 @@ cargo test -p dlink-desktop --test ui_logic   # 24 个 headless 交互逻辑测�
   - 主题：应用页分段按钮切浅色后调色板下一帧变浅；常用应用点击弹「正在打开 …」
 - **绘制回归（`tests/layout_bake.rs`、`tests/theme_glow.rs`）**：宽屏烘焙不丢右半卡片；`glow_in` 光晕网格顶点全部落在圆角矩形内（音乐封面方形光斑回归）
 - **更新与 AI（`tests/ai_update.rs`，8 例）**：语义化版本比较、Release JSON 解析 + gh-proxy 改写、```json 包裹/未知 action 丢弃/风量夹 0–7、无 key 不发请求、`apply` 把动作落到 mock 车况（温度 24 / 风量 5 / 座椅 2 / 天窗 40 / SOC 50 / 切页 / 暂停）、场景动作等价于空调面板、设置页「AI 助手」按钮 + Esc 关闭
-- **应用内直连与权限引导（`tests/link.rs`，6 例）**：假 `service` 脚本回 SOC 78 → `probe_with` 成功；权限被拒（stderr SecurityException）→ 失败并指路 dlink-bridge；`direct_connect_with` 成功后切到「车机」只读源；PC 无 `service` 命令时失败但不改源；点设置页「应用内直连」按钮能触发探测；第 6 例点「权限引导」打开弹层、打开时刷新开关状态、Esc 关闭
+- **应用内直连与权限引导（`tests/link.rs`，7 例）**：假 `service` 脚本回 SOC 78 → `probe_with` 成功；权限被拒（stderr SecurityException）→ 失败并指路 dlink-bridge；`direct_connect_with` 成功后切到「车机」只读源；PC 无 `service` 命令时失败但不改源；点设置页「应用内直连」按钮能触发探测；第 6 例点「权限引导」打开弹层、打开时刷新开关状态、Esc 关闭；第 7 例点「设为默认桌面」「取消默认桌面」两按钮（PC 状态为未检测）
 
 ## 设计要点
 

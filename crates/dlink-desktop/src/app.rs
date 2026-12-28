@@ -208,6 +208,8 @@ pub struct App {
     pub upd: crate::update::UpdateUi,
     /// 应用内直连车机（service call）状态
     pub link: crate::link::LinkUi,
+    /// 本应用当前是不是默认主屏幕（None = 未知 / PC）
+    pub home_default: Option<bool>,
     /// 三指手势跟踪（活动触点、三指中心起点/最后位置、本轮是否出现过三指）
     touches: std::collections::BTreeMap<u64, egui::Pos2>,
     tf_start: Option<egui::Pos2>,
@@ -409,6 +411,7 @@ impl App {
             ai: ai_ui,
             upd: Default::default(),
             link: link_ui,
+            home_default: launcher::is_default_home(),
             maps: launcher::map_candidates(),
             musics: launcher::music_candidates(),
             trunk_confirm: None,
@@ -485,6 +488,10 @@ impl App {
         let p = p.min(3);
         self.ac_panel = false;
         self.trunk_confirm = None;
+        if p == 3 {
+            // 进设置页时刷新「是否默认桌面」（JNI 一次，很轻）
+            self.home_default = launcher::is_default_home();
+        }
         if self.page != p {
             self.page_dir = if p > self.page { 1.0 } else { -1.0 };
             self.page = p;
@@ -521,6 +528,26 @@ impl App {
     /// 保存强调色到 dlink.conf（Android），PC 上仅内存生效
     pub fn save_accent(&mut self) {
         self.save_prefs();
+    }
+
+    /// 「设为默认桌面」：app 不能自己设，只能打开系统「默认应用 → 主屏幕」选择页
+    pub fn set_default_home(&mut self) {
+        let ok = launcher::open_home_settings();
+        self.toast(if ok { "已打开系统主屏幕设置：选「DiLink桌面」并点始终" } else { "PC 预览：车机上会打开默认桌面设置页" });
+    }
+
+    /// 「取消默认桌面」：先清本应用的 HOME 偏好，再打开系统选择页让用户挑别的桌面
+    pub fn clear_default_home(&mut self) {
+        let cleared = launcher::clear_home_default();
+        let opened = launcher::open_home_settings();
+        self.home_default = launcher::is_default_home();
+        if cleared {
+            self.toast(if opened { "已取消默认桌面，请在列表里改选其他桌面" } else { "已取消默认桌面" });
+        } else if opened {
+            self.toast("已打开主屏幕设置：改选其他桌面即可取消");
+        } else {
+            self.toast("PC 预览：车机上会清除默认桌面并打开选择页");
+        }
     }
 
     pub fn map_choice(&self) -> (String, String) {
