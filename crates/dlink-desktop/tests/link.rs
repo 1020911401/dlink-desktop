@@ -170,3 +170,28 @@ fn settings_direct_button_triggers_probe() {
     let (msg, _ok) = app.link.result.clone().expect("应有结果");
     assert!(msg.contains("service call") || msg.contains("直连"), "msg={msg}");
 }
+
+#[test]
+fn guide_button_opens_permission_guide_and_esc_closes() {
+    let (ctx, mut app, mut t) = mk_app();
+    for _ in 0..30 {
+        step(&ctx, &mut app, &mut t, vec![]);
+    }
+    assert!(!app.link.guide_open);
+    // 「权限引导」按钮：数据源卡片 (590..762, 602..648) 中心 (676, 625)
+    let p = Pos2::new(676.0, 625.0);
+    step(&ctx, &mut app, &mut t, vec![Event::PointerMoved(p)]);
+    step(&ctx, &mut app, &mut t, vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+    step(&ctx, &mut app, &mut t, vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+    step(&ctx, &mut app, &mut t, vec![]);
+    assert!(app.link.guide_open, "点权限引导应打开弹层");
+    assert!(app.link.adb.is_some(), "打开弹层时应刷新一次系统开关状态");
+    // 再跑几帧（渲染弹层，不应崩）
+    for _ in 0..5 {
+        step(&ctx, &mut app, &mut t, vec![]);
+    }
+    step(&ctx, &mut app, &mut t, vec![Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+    step(&ctx, &mut app, &mut t, vec![Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE }]);
+    step(&ctx, &mut app, &mut t, vec![]);
+    assert!(!app.link.guide_open, "Esc 应关闭权限引导");
+}

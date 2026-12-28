@@ -5,6 +5,8 @@
 //! 失败时提示改用车机桥（`dlink-bridge`，shell 身份，手机/电脑脚本已备）。
 
 use super::app::{build_source, App, SourceKind};
+use crate::theme::{self, with_alpha};
+use eframe::egui::{Align2, Color32};
 use dlink_signals::byd::{detect_protocol, signals_for, Protocol, Shell};
 use std::sync::mpsc;
 
@@ -55,6 +57,11 @@ pub struct LinkUi {
     /// 最近一次直连结果（文字, 是否成功）——显示在设置页「数据源」卡片里
     pub result: Option<(String, bool)>,
     pub rx: Option<mpsc::Receiver<LinkProbe>>,
+    /// 权限引导弹层是否打开
+    pub guide_open: bool,
+    /// 系统开关快照：Some(Some(true/false)) / Some(None)=读不到 / None=还没检测
+    pub adb: Option<Option<bool>>,
+    pub wifi_adb: Option<Option<bool>>,
 }
 
 impl App {
@@ -100,6 +107,106 @@ impl App {
             self.toast("已直连车机信号（应用内 service call）");
         } else {
             self.toast("应用内直连失败，请用车机桥（dlink-bridge）");
+        }
+    }
+}
+
+/// 打开「权限引导」弹层并刷新系统开关状态（USB 调试 / 无线调试）
+impl App {
+    pub fn open_guide(&mut self) {
+        self.link.guide_open = true;
+        self.refresh_guide_state();
+    }
+    pub fn refresh_guide_state(&mut self) {
+        self.link.adb = Some(super::launcher::adb_enabled());
+        self.link.wifi_adb = Some(super::launcher::wireless_adb_enabled());
+    }
+}
+
+fn state_text(v: Option<Option<bool>>) -> (String, bool, bool) {
+    // (文案, 是否已开, 是否已知)
+    match v {
+        None => ("未检测".into(), false, false),
+        Some(Some(true)) => ("已开启".into(), true, true),
+        Some(Some(false)) => ("未开启".into(), false, true),
+        Some(None) => ("读不到（旧系统）".into(), false, false),
+    }
+}
+
+/// 「连接车机数据 · 权限引导」弹层：告诉用户在车机上开什么、给一个直达系统设置页的按钮。
+pub fn guide_panel(ui: &mut egui::Ui, cv: &crate::theme::Cv, app: &mut App) {
+    use crate::theme::{dr, hit, mix};
+    let pal = cv.pal;
+    let scrim = dr(0.0, 0.0, 1920.0, 1080.0);
+    cv.fill(scrim, 0.0, Color32::from_black_alpha(0x66));
+    let panel = dr(430.0, 150.0, 1060.0, 760.0);
+    let outside = hit(ui, cv, scrim, "guide_scrim");
+    if outside.clicked() {
+        if let Some(p) = outside.interact_pointer_pos() {
+            if !cv.sr(panel).contains(p) {
+                app.link.guide_open = false;
+                return;
+            }
+        }
+    }
+    cv.shadow(panel, 36.0);
+    cv.fill(panel, 36.0, pal.sheet());
+    cv.stroke(panel, 36.0, with_alpha(Color32::WHITE, if pal.dark { 0.22 } else { 0.9 }), 1.0);
+    cv.text(474.0, 200.0, Align2::LEFT_CENTER, "连接车机数据 · 权限引导", 25.0, true, pal.text);
+    cv.text_fit(474.0, 234.0, Align2::LEFT_CENTER, "普通应用 UID 拿不到比亚迪 BYDAUTO 签名权限，读车况需要由 shell 身份的 dlink-bridge 代读", 14.5, false, pal.text3, 900.0);
+
+    // 状态 chips
+    let (adb_txt, adb_on, _) = state_text(app.link.adb);
+    let (wifi_txt, wifi_on, _) = state_text(app.link.wifi_adb);
+    let _ = cv.chip(474.0, 262.0, 40.0, &format!("USB 调试：{adb_txt}"), 15.0, if adb_on { pal.good } else { pal.warn }, false);
+    let _ = cv.chip(820.0, 262.0, 40.0, &format!("无线调试：{wifi_txt}"), 15.0, if wifi_on { pal.good } else { pal.text2 }, false);
+
+    // 步骤
+    let steps: [(&str, &str); 4] = [
+        ("1", "打开开发者选项：系统 设置 → 关于车机/版本 → 连续点版本号 7 次（或点下方按钮直达）"),
+        ("2", "在开发者选项里打开「USB 调试」；有「无线调试」的固件也一起打开"),
+        ("3", "手机 Termux（或电脑）连上后跑一次脚本：sh phone_install_car.sh —— 它会 adb 连车机、安装本 APK 并以 shell 身份启动 dlink-bridge"),
+        ("4", "回到这里点「车机信号」；桌面右上角变成「车桥 · CAN · 本机」绿点即成功（也可先点「应用内直连」试能否免桥直读）"),
+    ];
+    for (i, (n, text)) in steps.iter().enumerate() {
+        let y = 330.0 + i as f32 * 82.0;
+        cv.circle(492.0, y + 14.0, 15.0, with_alpha(pal.accent, 0.9));
+        cv.text(492.0, y + 13.0, Align2::CENTER_CENTER, n, 15.0, true, Color32::WHITE);
+        cv.wrap(522.0, y, 900.0, text, 16.0, false, pal.text);
+    }
+
+    cv.text_fit(474.0, 690.0, Align2::LEFT_CENTER, "为什么不能一键授权：BYDAUTO_*_GET 是 BYD 签名级权限，只有系统/签名应用能拿；shell（adb）身份可读但需要上面第 2、3 步。", 13.5, false, pal.text3, 970.0);
+
+    // 按钮行
+    let btns: [(&str, f32, f32); 4] = [
+        ("打开开发者选项", 474.0, 176.0),
+        ("本应用详情", 664.0, 150.0),
+        ("重新检测", 828.0, 132.0),
+        ("关闭", 1310.0, 132.0),
+    ];
+    for (label, x, w) in btns {
+        let r = dr(x, 734.0, w, 54.0);
+        let resp = hit(ui, cv, r, ("guide_btn", label));
+        let hn = theme::anim_bool(cv, resp.id.with("h"), resp.hovered(), 0.12);
+        let primary = label == "打开开发者选项";
+        cv.fill(r, 27.0, if primary { mix(pal.accent, Color32::WHITE, 0.14 * hn) } else { mix(pal.chip_bg(), pal.card_hi, hn) });
+        if !primary {
+            cv.stroke(r, 27.0, pal.card_stroke, 1.0);
+        }
+        cv.text(r.center().x, r.center().y - 1.0, Align2::CENTER_CENTER, label, 16.0, primary, if primary { Color32::WHITE } else { pal.text });
+        if resp.clicked() {
+            match label {
+                "打开开发者选项" => {
+                    let ok = crate::launcher::open_developer_settings();
+                    app.toast(if ok { "已打开开发者选项" } else { "PC 预览：请在车机上手动进入 设置→开发者选项" });
+                }
+                "本应用详情" => {
+                    let ok = crate::launcher::open_app_details();
+                    app.toast(if ok { "已打开本应用详情" } else { "PC 预览：无系统设置页" });
+                }
+                "重新检测" => app.refresh_guide_state(),
+                _ => app.link.guide_open = false,
+            }
         }
     }
 }

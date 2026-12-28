@@ -359,6 +359,13 @@ impl App {
         // DLINK_DEMO_AI=1：启动即展开 AI 助手面板（截图/调试）
         ai_ui.open = std::env::var("DLINK_DEMO_AI").is_ok();
         ai_ui.cfg_open = std::env::var("DLINK_DEMO_AI_CFG").is_ok();
+        let mut link_ui = crate::link::LinkUi::default();
+        // DLINK_DEMO_GUIDE=1：启动即展开权限引导弹层（截图/调试）
+        link_ui.guide_open = std::env::var("DLINK_DEMO_GUIDE").is_ok();
+        if link_ui.guide_open {
+            link_ui.adb = Some(launcher::adb_enabled());
+            link_ui.wifi_adb = Some(launcher::wireless_adb_enabled());
+        }
         Self {
             page: opts.page.min(3),
             page_t: 5.0,
@@ -401,7 +408,7 @@ impl App {
             prefs,
             ai: ai_ui,
             upd: Default::default(),
-            link: Default::default(),
+            link: link_ui,
             maps: launcher::map_candidates(),
             musics: launcher::music_candidates(),
             trunk_confirm: None,
@@ -689,7 +696,9 @@ impl App {
             self.request_shot(p, false);
         }
         if esc {
-            if self.ai.open {
+            if self.link.guide_open {
+                self.link.guide_open = false;
+            } else if self.ai.open {
                 self.ai.open = false;
             } else if self.accent_dialog {
                 self.accent_dialog = false;
@@ -847,6 +856,7 @@ impl App {
             || self.ai.open
             || self.ai.busy
             || self.link.busy
+            || self.link.guide_open
             || self.upd.state == crate::update::UpdState::Checking;
         if animating && self.v.ac.on {
             self.fan_angle += dt * (1.2 + self.v.ac.fan as f32 * 0.9);
@@ -1074,6 +1084,9 @@ impl App {
         }
         if self.ai.open {
             ai::panel(ui, &cv, self);
+        }
+        if self.link.guide_open {
+            crate::link::guide_panel(ui, &cv, self);
         }
         chrome::toast(ui, &cv, self);
 

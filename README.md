@@ -213,6 +213,20 @@ APK 内 UI 若显示「车桥未连接」：进「应用 → 桌面设置 → �
 - 探测在后台线程（`mpsc` + `poll_link()` 每帧 try_recv），不卡 UI；`Shell` 可注入（`direct_connect_with(shell)`）便于用假 `service` 脚本单测（`tests/link.rs` 5 例）。
 - 没做：在 app 里起 `dlink-bridge`（它本来就是要 shell 身份，app 拉起来也一样被 SELinux 拦）。
 
+### 权限引导（`link::guide_panel`）
+
+设置页「数据源」卡片第 4 个按钮 **权限引导**：弹层给出 4 步 + 状态 chips + 直达按钮。
+
+| 元素 | 实现 |
+|---|---|
+| 状态 chips | `launcher::adb_enabled()` / `wireless_adb_enabled()`：JNI 读 `Settings$Global.getInt(contentResolver, "adb_enabled" / "adb_wifi_enabled", -1)` → 已开启 / 未开启 / 读不到（旧系统） / 未检测 |
+| 「打开开发者选项」 | JNI `Intent(android.settings.APPLICATION_DEVELOPMENT_SETTINGS)` + `FLAG_ACTIVITY_NEW_TASK`（`launcher::open_developer_settings`） |
+| 「本应用详情」 | JNI `Intent(android.settings.APPLICATION_DETAILS_SETTINGS, data=package:com.dlink.desktop)`（权限/默认桌面都在这里） |
+| 「重新检测」 | 重新读两个开关；「关闭」/Esc/点遮罩关闭 |
+| 步骤 | 1 开开发者选项（连点版本号 7 次）→ 2 开 USB/无线调试 → 3 手机 Termux 跑 `phone_install_car.sh`（shell 身份起 dlink-bridge）→ 4 回来点「车机信号」看右上角「车桥 · CAN · 本机」绿点 |
+
+**为什么不「一键授权」**：`BYDAUTO_*_GET` 是 BYD 签名级权限，只能 BYD 签名/系统应用拿到；普通 app 既不能 `requestPermissions` 也不能 SELinux 绕过。能做的只有把系统开关状态读出来 + 把用户送到对应系统设置页。`DLINK_DEMO_GUIDE=1` 启动即开弹层（截图 `shots/permission-guide.png`）。
+
 ## 更新检查与自更新
 
 设置页右下「AI 助手与更新」卡片：显示 `版本 v0.1.0 (sha)`、状态行、`检查更新` / `下载 vX` 按钮。
@@ -311,7 +325,7 @@ APK 内 UI 若显示「车桥未连接」：进「应用 → 桌面设置 → �
 ## 测试
 
 ```
-cargo test            # 仓库根目录：54 个测试
+cargo test            # 仓库根目录：55 个测试
 cargo test -p dlink-desktop --test ui_logic   # 24 个 headless 交互逻辑测试
 ```
 
@@ -328,7 +342,7 @@ cargo test -p dlink-desktop --test ui_logic   # 24 个 headless 交互逻辑测�
   - 主题：应用页分段按钮切浅色后调色板下一帧变浅；常用应用点击弹「正在打开 …」
 - **绘制回归（`tests/layout_bake.rs`、`tests/theme_glow.rs`）**：宽屏烘焙不丢右半卡片；`glow_in` 光晕网格顶点全部落在圆角矩形内（音乐封面方形光斑回归）
 - **更新与 AI（`tests/ai_update.rs`，8 例）**：语义化版本比较、Release JSON 解析 + gh-proxy 改写、```json 包裹/未知 action 丢弃/风量夹 0–7、无 key 不发请求、`apply` 把动作落到 mock 车况（温度 24 / 风量 5 / 座椅 2 / 天窗 40 / SOC 50 / 切页 / 暂停）、场景动作等价于空调面板、设置页「AI 助手」按钮 + Esc 关闭
-- **应用内直连（`tests/link.rs`，5 例）**：假 `service` 脚本回 SOC 78 → `probe_with` 成功；权限被拒（stderr SecurityException）→ 失败并指路 dlink-bridge；`direct_connect_with` 成功后切到「车机」只读源；PC 无 `service` 命令时失败但不改源；点设置页「应用内直连」按钮能触发探测
+- **应用内直连与权限引导（`tests/link.rs`，6 例）**：假 `service` 脚本回 SOC 78 → `probe_with` 成功；权限被拒（stderr SecurityException）→ 失败并指路 dlink-bridge；`direct_connect_with` 成功后切到「车机」只读源；PC 无 `service` 命令时失败但不改源；点设置页「应用内直连」按钮能触发探测；第 6 例点「权限引导」打开弹层、打开时刷新开关状态、Esc 关闭
 
 ## 设计要点
 

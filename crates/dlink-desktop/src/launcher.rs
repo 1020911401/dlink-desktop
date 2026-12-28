@@ -125,6 +125,54 @@ pub fn launch_dialer() -> bool {
     }
 }
 
+/// 打开系统「开发者选项」页面（引导开启 USB/无线调试）
+pub fn open_developer_settings() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        jni_impl::open_settings("android.settings.APPLICATION_DEVELOPMENT_SETTINGS", None)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}
+
+/// 打开本应用的系统详情页（权限/存储/默认桌面都在这里）
+pub fn open_app_details() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        jni_impl::open_settings("android.settings.APPLICATION_DETAILS_SETTINGS", Some("package:com.dlink.desktop"))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}
+
+/// 读系统「USB 调试」开关（Settings.Global.ADB_ENABLED）。PC / 读不到返回 None。
+pub fn adb_enabled() -> Option<bool> {
+    #[cfg(target_os = "android")]
+    {
+        jni_impl::global_int("adb_enabled")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
+/// 读系统「无线调试」开关（Settings.Global.ADB_WIFI_ENABLED，Android 11+；旧系统读不到 → None）
+pub fn wireless_adb_enabled() -> Option<bool> {
+    #[cfg(target_os = "android")]
+    {
+        jni_impl::global_int("adb_wifi_enabled")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
 /// 用系统浏览器/下载器打开一个 URL（安卓：Intent ACTION_VIEW + http(s) data；PC：返回 false）
 pub fn open_url(url: &str) -> bool {
     #[cfg(target_os = "android")]
@@ -332,6 +380,57 @@ mod jni_impl {
         .unwrap_or(false);
         eprintln!("[dlink] launch_dialer -> {r}");
         r
+    }
+
+    /// 用 action 起一个系统设置页；data 非空时 setData(Uri.parse(data))
+    pub fn open_settings(action: &str, data: Option<&str>) -> bool {
+        let r = with_activity(|env, activity| {
+            let jact = env.new_string(action).ok()?;
+            let intent = env
+                .new_object("android/content/Intent", "(Ljava/lang/String;)V", &[JValue::Object(&JObject::from(jact))])
+                .ok()?;
+            if let Some(d) = data {
+                let jd = env.new_string(d).ok()?;
+                let uri = env
+                    .call_static_method("android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", &[JValue::Object(&JObject::from(jd))])
+                    .ok()?
+                    .l()
+                    .ok()?;
+                let _ = env.call_method(&intent, "setData", "(Landroid/net/Uri;)Landroid/content/Intent;", &[JValue::Object(&uri)]);
+            }
+            add_new_task(env, &intent);
+            match env.call_method(activity, "startActivity", "(Landroid/content/Intent;)V", &[JValue::Object(&intent)]) {
+                Ok(_) => Some(true),
+                Err(e) => {
+                    eprintln!("[dlink] open_settings({action}) err: {e}");
+                    Some(false)
+                }
+            }
+        });
+        r.unwrap_or(false)
+    }
+
+    /// Settings.Global.getInt(contentResolver, key, -1) != 0
+    pub fn global_int(key: &str) -> Option<bool> {
+        with_activity(|env, activity| {
+            let cr = env.call_method(activity, "getContentResolver", "()Landroid/content/ContentResolver;", &[]).ok()?.l().ok()?;
+            let jkey = env.new_string(key).ok()?;
+            let v = env
+                .call_static_method(
+                    "android/provider/Settings$Global",
+                    "getInt",
+                    "(Landroid/content/ContentResolver;Ljava/lang/String;I)I",
+                    &[JValue::Object(&cr), JValue::Object(&JObject::from(jkey)), JValue::Int(-1)],
+                )
+                .ok()?
+                .i()
+                .ok()?;
+            if v < 0 {
+                None
+            } else {
+                Some(v != 0)
+            }
+        })
     }
 
     /// Intent ACTION_VIEW + Uri.parse(url) → 系统浏览器/下载器（用于打开新版 APK 下载链接）

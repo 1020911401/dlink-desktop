@@ -155,6 +155,18 @@ pub fn draw(ui: &mut egui::Ui, cv: &Cv, app: &mut App) {
             app.direct_connect();
         }
     }
+    // 权限引导：接线步骤 + 直达开发者选项（app 不能给自己授 BYDAUTO 签名权限）
+    {
+        let r = dr(590.0, 602.0, 172.0, 46.0);
+        let resp = hit(ui, cv, r, "src_guide");
+        let hn = theme::anim_bool(cv, resp.id.with("h"), resp.hovered(), 0.12);
+        cv.fill(r, 23.0, mix(pal.chip_bg(), pal.card_hi, hn));
+        cv.stroke(r, 23.0, pal.card_stroke, 1.0);
+        cv.text(r.center().x, r.center().y - 1.0, Align2::CENTER_CENTER, "权限引导", 16.0, false, pal.text);
+        if resp.clicked() {
+            app.open_guide();
+        }
+    }
     let note = if app.read_only_source() && !app.src.online() {
         "未连上车机信号：车机 adb shell 里启动 dlink-bridge（127.0.0.1:45678），再点「车机信号」重连"
     } else if app.read_only_source() {
