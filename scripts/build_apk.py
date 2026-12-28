@@ -36,6 +36,9 @@ MANIFEST = """<?xml version="1.0" encoding="utf-8"?>
     android:versionCode="1"
     android:versionName="0.1.0">
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="28" />
+    <!-- AI 请求 / 检查更新 / 读车桥 127.0.0.1:45678 都需要 INTERNET（loopback socket 也要） -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <application
         android:label="DiLink桌面"
         android:hasCode="false"
