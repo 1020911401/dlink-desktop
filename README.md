@@ -61,6 +61,8 @@ cargo run -p dlink-desktop --release -- --shot shots/home.png --page home --them
 | `--size 1920x1080` / `--fullscreen` | 窗口大小 / 无边框全屏（车机用） |
 | `--max-seconds N` | N 秒后自动退出（跑稳定性测试） |
 | `--list-signals` | 打印内置信号地址表后退出 |
+| `--version` | 打印版本 + 构建短 sha（如 `dlink-desktop 0.1.0 (dccf386)`）后退出 |
+| `--check-update` | 命令行检查 GitHub 最新 Release（打印 `latest=… newer=… url=…`）后退出 |
 
 ### 键盘 / 触控
 
@@ -203,6 +205,33 @@ APK 内 UI 若显示「车桥未连接」：进「应用 → 桌面设置 → �
 | 默认应用 | 默认地图 / 默认音乐 循环切换（Dock 与磁贴共用） |
 | 近 7 天能耗 | 7 根柱 + 今日高亮和「今天」标注、日均虚线 + 表头「日均 x.x」 |
 
+## 更新检查与自更新
+
+设置页右下「AI 助手与更新」卡片：显示 `版本 v0.1.0 (sha)`、状态行、`检查更新` / `下载 vX` 按钮。
+
+| 环节 | 实现 |
+|---|---|
+| 版本号 | `Cargo.toml` 的 0.1.0 + `build.rs` 注入 `DLINK_GIT_SHA`（`git rev-parse --short HEAD`，取不到写 `unknown`）；`--version` 同源 |
+| 查最新版 | 后台线程 `GET https://api.github.com/repos/1020911401/dlink-desktop/releases/latest`（`ureq` + rustls，10 s 超时）；`404` 视为「还没有 Release」；`update::fetch_latest()` |
+| 比较 | `update::is_newer(latest_tag, current)` 逐段数字比较（`v0.2.0 > 0.1.0`，缺段补 0） |
+| 下载 | APK 资产的 `browser_download_url` 自动套 `https://gh-proxy.com/` 镜像（车机直连 github.com 常被重置）；Android 用 JNI `Intent ACTION_VIEW + Uri.parse(url)`（`launcher::open_url`）交给系统浏览器/下载器，下载完在通知栏点「安装」；PC 只打印 URL |
+| 阻塞模型 | 请求在 `std::thread::spawn` + `mpsc::channel`，`App::poll_update()` 每帧 `try_recv()`；无锁、不卡 UI；检查中也算 animating |
+
+**没做的事（取舍）**：应用内直接调 `PackageInstaller` / `content://` 安装需要 Java `FileProvider`（本 APK 无 Java 代码、只有 `android.app.NativeActivity`），所以新版下载走系统浏览器 + 用户点安装；这是 Android 系统本身也要求的确认步骤。
+
+## AI 指令助手
+
+点设置页 `AI 助手` 打开弹层（`DLINK_DEMO_AI=1` 启动即开）：一行快捷指令 chips（不用打字）、输入框 + 发送、结果区（模型回复 + 已执行动作 chips）、`配置 API` 里的接口地址 / 模型 / API Key。
+
+| 项 | 说明 |
+|---|---|
+| 接口 | 任意 OpenAI 兼容 `/chat/completions`：默认 `https://api.deepseek.com/v1` + `deepseek-chat`（`AiConfig`，`ai.rs`） |
+| 配置 | `dlink.conf` 的 `ai_base= / ai_model= / ai_key=`（Android 应用私有目录）；PC 联调用环境变量 `DLINK_AI_KEY / DLINK_AI_BASE / DLINK_AI_MODEL` |
+| 协议 | system prompt 给出动作表 + 当前车况摘要（电量/续航/空调/天窗/挡位/当前页），要求模型**只回 JSON** `{"say":"…","actions":[…]}`；`parse_plan` 容忍 ```json 包裹/前后废话，未知 action 丢弃，数值范围夹紧 |
+| 动作集（→ 现有 `ControlCommand`） | `ac_temp` / `ac_on` / `fan` / `auto` / `recirc` / `defrost` / `seat_heat` / `scene`(一键清凉…洗车) / `sunroof` / `sunshade` / `trunk` / `soc_target` / `soc_forced` / `page` / `launch`(map/music/dial) / `play` / `next` / `prev` |
+| 只读数据源 | `app.cmd` 的指令照旧被拦（弹「只读」提示），`apply` 只把真正生效的动作算进「已执行」 |
+| 无 key/断网 | 无 key 自动展开配置区并提示；请求失败在结果区显示原因，不卡界面 |
+
 ## 视觉修复（2026-12 打磨）
 
 - `Cv::glow_in(r, radius, …)`：按圆角矩形 SDF 二分求交把光晕扇形收进圆角内（回归测试 `tests/theme_glow.rs`）；此前 `clip(art) + glow` 只裁矩形，音乐封面右上角露出一块方形光斑
@@ -274,7 +303,7 @@ APK 内 UI 若显示「车桥未连接」：进「应用 → 桌面设置 → �
 ## 测试
 
 ```
-cargo test            # 仓库根目录：41 个测试
+cargo test            # 仓库根目录：49 个测试
 cargo test -p dlink-desktop --test ui_logic   # 24 个 headless 交互逻辑测试
 ```
 
@@ -290,6 +319,7 @@ cargo test -p dlink-desktop --test ui_logic   # 24 个 headless 交互逻辑测�
   - 只读数据源（离线 bridge）：座椅加热/风量/场景/C 键全部被拦，状态不变并弹「只读」提示
   - 主题：应用页分段按钮切浅色后调色板下一帧变浅；常用应用点击弹「正在打开 …」
 - **绘制回归（`tests/layout_bake.rs`、`tests/theme_glow.rs`）**：宽屏烘焙不丢右半卡片；`glow_in` 光晕网格顶点全部落在圆角矩形内（音乐封面方形光斑回归）
+- **更新与 AI（`tests/ai_update.rs`，8 例）**：语义化版本比较、Release JSON 解析 + gh-proxy 改写、```json 包裹/未知 action 丢弃/风量夹 0–7、无 key 不发请求、`apply` 把动作落到 mock 车况（温度 24 / 风量 5 / 座椅 2 / 天窗 40 / SOC 50 / 切页 / 暂停）、场景动作等价于空调面板、设置页「AI 助手」按钮 + Esc 关闭
 
 ## 设计要点
 
@@ -298,3 +328,4 @@ cargo test -p dlink-desktop --test ui_logic   # 24 个 headless 交互逻辑测�
 - 字体：`C:\Windows\Fonts\msyh.ttc` + `msyhbd.ttc`（可用 `DLINK_FONT` 覆盖；Android 依次找
   NotoSansCJK / MiSans / DroidSansFallback）
 - 配色：`Palette::dark()/light()`，`ThemeMode::Auto` 按 18:00–06:00 切深色
+- 网络：`ureq`（rustls，无 OpenSSL）+ `serde_json`；Android 交叉编译已验证（aarch64-linux-android），APK 因此从 8.2 MB 涨到 10.7 MB

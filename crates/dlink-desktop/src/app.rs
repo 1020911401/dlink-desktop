@@ -1,7 +1,7 @@
 //! Application state + the eframe update loop.
 
 use crate::chrome;
-use crate::{acpanel, apps, home, launcher, settings, vehicle};
+use crate::{acpanel, ai, apps, home, launcher, settings, vehicle};
 use crate::theme::{self, Cv, Palette, ThemeMode};
 use dlink_signals::{ControlCommand, VehicleSource, VehicleState};
 use eframe::egui::{self, Color32, Key, Pos2};
@@ -202,6 +202,10 @@ pub struct App {
     pub accent: Color32,
     /// 自定义强调色弹层是否打开
     pub accent_dialog: bool,
+    /// AI 指令助手面板
+    pub ai: ai::AiUi,
+    /// 检查更新状态
+    pub upd: crate::update::UpdateUi,
     /// 三指手势跟踪（活动触点、三指中心起点/最后位置、本轮是否出现过三指）
     touches: std::collections::BTreeMap<u64, egui::Pos2>,
     tf_start: Option<egui::Pos2>,
@@ -212,11 +216,22 @@ pub struct App {
     first_frame_logged: bool,
 }
 
-/// 默认应用选择（地图/音乐）
-#[derive(Clone, Copy, Debug, Default)]
+/// 默认应用选择（地图/音乐）+ AI 助手配置
+#[derive(Clone, Debug)]
 pub struct Prefs {
     pub map_idx: usize,
     pub music_idx: usize,
+    /// AI 助手配置（OpenAI 兼容接口；key 只在车机本机 dlink.conf）
+    pub ai_base: String,
+    pub ai_model: String,
+    pub ai_key: String,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        let a = ai::AiConfig::default();
+        Self { map_idx: 0, music_idx: 0, ai_base: a.base_url, ai_model: a.model, ai_key: a.api_key }
+    }
 }
 
 /// 车机端持久化路径（应用私有目录，app uid 可写）
@@ -234,9 +249,28 @@ fn load_prefs() -> Prefs {
                 match k.trim() {
                     "map" => p.map_idx = idx.min(launcher::MAP_CANDIDATES.len().saturating_sub(1)),
                     "music" => p.music_idx = idx.min(launcher::MUSIC_CANDIDATES.len().saturating_sub(1)),
+                    "ai_base" if !v.trim().is_empty() => p.ai_base = v.trim().to_string(),
+                    "ai_model" if !v.trim().is_empty() => p.ai_model = v.trim().to_string(),
+                    "ai_key" => p.ai_key = v.trim().to_string(),
                     _ => {}
                 }
             }
+        }
+    }
+    // PC 联调：DLINK_AI_KEY / DLINK_AI_BASE / DLINK_AI_MODEL 覆盖配置（不用把 key 写进文件）
+    if let Ok(k) = std::env::var("DLINK_AI_KEY") {
+        if !k.trim().is_empty() {
+            p.ai_key = k.trim().to_string();
+        }
+    }
+    if let Ok(b) = std::env::var("DLINK_AI_BASE") {
+        if !b.trim().is_empty() {
+            p.ai_base = b.trim().to_string();
+        }
+    }
+    if let Ok(m) = std::env::var("DLINK_AI_MODEL") {
+        if !m.trim().is_empty() {
+            p.ai_model = m.trim().to_string();
         }
     }
     p
@@ -315,6 +349,14 @@ impl App {
             done: Arc::new(AtomicBool::new(false)),
             error: Arc::new(AtomicBool::new(false)),
         });
+        let prefs = load_prefs();
+        let mut ai_ui = ai::AiUi::default();
+        ai_ui.cfg.base_url = prefs.ai_base.clone();
+        ai_ui.cfg.model = prefs.ai_model.clone();
+        ai_ui.cfg.api_key = prefs.ai_key.clone();
+        // DLINK_DEMO_AI=1：启动即展开 AI 助手面板（截图/调试）
+        ai_ui.open = std::env::var("DLINK_DEMO_AI").is_ok();
+        ai_ui.cfg_open = std::env::var("DLINK_DEMO_AI_CFG").is_ok();
         Self {
             page: opts.page.min(3),
             page_t: 5.0,
@@ -354,7 +396,9 @@ impl App {
             // DLINK_DEMO_PANEL=1：启动就展开空调面板（截图/调试用）
             ac_panel: std::env::var("DLINK_DEMO_PANEL").is_ok(),
             ac_t: 1.0,
-            prefs: load_prefs(),
+            prefs,
+            ai: ai_ui,
+            upd: Default::default(),
             maps: launcher::map_candidates(),
             musics: launcher::music_candidates(),
             trunk_confirm: None,
@@ -451,7 +495,15 @@ impl App {
             }
             let _ = std::fs::write(
                 PREFS_PATH,
-                format!("map={}\nmusic={}\naccent={:06X}\n", self.prefs.map_idx, self.prefs.music_idx, accent_rgb(self.accent)),
+                format!(
+                    "map={}\nmusic={}\naccent={:06X}\nai_base={}\nai_model={}\nai_key={}\n",
+                    self.prefs.map_idx,
+                    self.prefs.music_idx,
+                    accent_rgb(self.accent),
+                    self.ai.cfg.base_url.trim(),
+                    self.ai.cfg.model.trim(),
+                    self.ai.cfg.api_key.trim()
+                ),
             );
         }
     }
@@ -634,7 +686,9 @@ impl App {
             self.request_shot(p, false);
         }
         if esc {
-            if self.accent_dialog {
+            if self.ai.open {
+                self.ai.open = false;
+            } else if self.accent_dialog {
                 self.accent_dialog = false;
             } else if self.trunk_confirm.is_some() {
                 self.trunk_confirm = None;
@@ -729,6 +783,9 @@ impl App {
         let ctx = &ctx;
         let frame_t0 = std::time::Instant::now();
         self.frame += 1;
+        // 后台线程（AI 请求 / 检查更新）结果轮询（无锁 try_recv）
+        self.poll_ai();
+        self.poll_update();
         let raw_dt_in = ctx.input(|i| i.stable_dt);
         // 休眠/后台回来（息屏、切走再回来）：间隔 > 5s 视为唤醒，清掉残留瞬时状态并立刻全速重绘 1.5s
         let woke = raw_dt_in > 5.0;
@@ -782,7 +839,10 @@ impl App {
             || self.apps_opened.is_some()
             || self.page_t < 0.8
             || self.t < self.anim_until
-            || self.frame <= 3;
+            || self.frame <= 3
+            || self.ai.open
+            || self.ai.busy
+            || self.upd.state == crate::update::UpdState::Checking;
         if animating && self.v.ac.on {
             self.fan_angle += dt * (1.2 + self.v.ac.fan as f32 * 0.9);
         }
@@ -1006,6 +1066,9 @@ impl App {
         }
         if self.accent_dialog {
             settings::accent_dialog(ui, &cv, self);
+        }
+        if self.ai.open {
+            ai::panel(ui, &cv, self);
         }
         chrome::toast(ui, &cv, self);
 

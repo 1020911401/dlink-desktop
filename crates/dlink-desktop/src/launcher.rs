@@ -125,6 +125,19 @@ pub fn launch_dialer() -> bool {
     }
 }
 
+/// 用系统浏览器/下载器打开一个 URL（安卓：Intent ACTION_VIEW + http(s) data；PC：返回 false）
+pub fn open_url(url: &str) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        jni_impl::open_url(url)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = url;
+        false
+    }
+}
+
 #[cfg(target_os = "android")]
 mod jni_impl {
     use jni::objects::{JObject, JValue};
@@ -319,5 +332,44 @@ mod jni_impl {
         .unwrap_or(false);
         eprintln!("[dlink] launch_dialer -> {r}");
         r
+    }
+
+    /// Intent ACTION_VIEW + Uri.parse(url) → 系统浏览器/下载器（用于打开新版 APK 下载链接）
+    pub fn open_url(url: &str) -> bool {
+        let r = with_activity(|env, activity| {
+            let jurl = env.new_string(url).ok()?;
+            let uri = env
+                .call_static_method(
+                    "android/net/Uri",
+                    "parse",
+                    "(Ljava/lang/String;)Landroid/net/Uri;",
+                    &[JValue::Object(&JObject::from(jurl))],
+                )
+                .ok()?
+                .l()
+                .ok()?;
+            let action = env.new_string("android.intent.action.VIEW").ok()?;
+            let intent = env
+                .new_object("android/content/Intent", "(Ljava/lang/String;)V", &[JValue::Object(&JObject::from(action))])
+                .ok()?;
+            env.call_method(
+                &intent,
+                "setData",
+                "(Landroid/net/Uri;)Landroid/content/Intent;",
+                &[JValue::Object(&uri)],
+            )
+            .ok()?;
+            add_new_task(env, &intent);
+            match env.call_method(activity, "startActivity", "(Landroid/content/Intent;)V", &[JValue::Object(&intent)]) {
+                Ok(_) => Some(true),
+                Err(e) => {
+                    eprintln!("[dlink] open_url startActivity err: {e}");
+                    Some(false)
+                }
+            }
+        });
+        let ok = r.unwrap_or(false);
+        eprintln!("[dlink] open_url -> {ok}");
+        ok
     }
 }

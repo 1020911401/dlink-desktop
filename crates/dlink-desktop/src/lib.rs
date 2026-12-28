@@ -9,9 +9,11 @@ pub mod app;
 pub mod apps;
 pub mod launcher;
 pub mod settings;
+pub mod ai;
 pub mod chrome;
 pub mod home;
 pub mod theme;
+pub mod update;
 pub mod vehicle;
 
 use app::{App, Opts};

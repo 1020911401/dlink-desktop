@@ -274,7 +274,7 @@ pub fn draw(ui: &mut egui::Ui, cv: &Cv, app: &mut App) {
     cv.text(984.0, 448.0, Align2::LEFT_CENTER, &format!("DiLink 5.0 风格桌面 · 宋 Pro 2022 · 版本 {}", env!("CARGO_PKG_VERSION")), 13.5, false, pal.text3);
 
     // ================= 近 7 天能耗 =================
-    let c4 = dr(944.0, 490.0, 936.0, 440.0);
+    let c4 = dr(944.0, 490.0, 936.0, 300.0);
     cv.card(c4, 32.0);
     cv.text(972.0, 528.0, Align2::LEFT_CENTER, "近 7 天能耗", 22.0, true, pal.text);
     let vals = app.v.week_elec_kwh100;
@@ -287,8 +287,8 @@ pub fn draw(ui: &mut egui::Ui, cv: &Cv, app: &mut App) {
     let area_w = 876.0;
     let bw = 64.0;
     let gap = (area_w - 7.0 * bw) / 6.0;
-    let base_y = 836.0;
-    let max_h = 168.0;
+    let base_y = 740.0;
+    let max_h = 132.0;
     cv.fill(dr(x0, base_y + 1.0, area_w, 1.5), 0.0, with_alpha(pal.text, 0.10));
     // 均值参考线（虚线）
     let avg_y = base_y - (avg / max * max_h);
@@ -311,6 +311,43 @@ pub fn draw(ui: &mut egui::Ui, cv: &Cv, app: &mut App) {
         cv.text(x + bw * 0.5, base_y + 22.0, Align2::CENTER_CENTER, day, 15.0, today, if today { pal.text } else { pal.text3 });
         if today {
             cv.text(x + bw * 0.5, base_y + 46.0, Align2::CENTER_CENTER, "今天", 13.0, true, pal.accent);
+        }
+    }
+
+    // ================= AI 助手与更新 =================
+    let c6 = dr(944.0, 804.0, 936.0, 126.0);
+    cv.card(c6, 32.0);
+    cv.text(972.0, 830.0, Align2::LEFT_CENTER, "AI 助手与更新", 19.0, true, pal.text);
+    cv.text(972.0, 860.0, Align2::LEFT_CENTER, &format!("版本 {}", crate::update::version_line()), 13.5, false, pal.text3);
+    let (st, ok) = app.upd.status_text();
+    cv.text_fit(972.0, 890.0, Align2::LEFT_CENTER, &st, 14.0, false, if ok { pal.text2 } else { pal.warn }, 296.0);
+    let ai_btn = dr(1286.0, 838.0, 168.0, 52.0);
+    let aresp = hit(ui, cv, ai_btn, "st_ai_open");
+    let ahn = theme::anim_bool(cv, aresp.id.with("h"), aresp.hovered(), 0.12);
+    cv.fill(ai_btn, 26.0, mix(pal.accent, Color32::WHITE, 0.14 * ahn));
+    cv.text(ai_btn.center().x, ai_btn.center().y - 1.0, Align2::CENTER_CENTER, "AI 助手", 17.0, true, Color32::WHITE);
+    if aresp.clicked() {
+        app.ai.open = true;
+    }
+    let chk = dr(1466.0, 838.0, 168.0, 52.0);
+    let cresp = hit(ui, cv, chk, "st_upd_check");
+    let chn = theme::anim_bool(cv, cresp.id.with("h"), cresp.hovered(), 0.12);
+    let checking = matches!(app.upd.state, crate::update::UpdState::Checking);
+    cv.fill(chk, 26.0, if checking { pal.chip_bg() } else { mix(pal.chip_bg(), pal.card_hi, chn) });
+    cv.stroke(chk, 26.0, pal.card_stroke, 1.0);
+    cv.text(chk.center().x, chk.center().y - 1.0, Align2::CENTER_CENTER, if checking { "检查中…" } else { "检查更新" }, 16.0, false, pal.text);
+    if cresp.clicked() && !checking {
+        app.check_update();
+    }
+    if let crate::update::UpdState::Newer(l) = &app.upd.state {
+        let tag = l.tag.clone();
+        let dl = dr(1646.0, 838.0, 202.0, 52.0);
+        let dresp = hit(ui, cv, dl, "st_upd_dl");
+        let dhn = theme::anim_bool(cv, dresp.id.with("h"), dresp.hovered(), 0.12);
+        cv.fill(dl, 26.0, mix(pal.good, Color32::WHITE, 0.14 * dhn));
+        cv.text(dl.center().x, dl.center().y - 1.0, Align2::CENTER_CENTER, &format!("下载 {tag}"), 16.0, true, Color32::WHITE);
+        if dresp.clicked() {
+            app.open_update_download();
         }
     }
 }

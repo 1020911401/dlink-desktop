@@ -185,7 +185,7 @@ pub fn draw(ui: &mut egui::Ui, cv: &Cv, app: &mut App) {
     }
 }
 
-fn set_temp(app: &mut App, passenger: bool, target: f32) {
+pub(crate) fn set_temp(app: &mut App, passenger: bool, target: f32) {
     let cur = if passenger { app.v.ac.temp_passenger } else { app.v.ac.temp_driver };
     let d = target - cur;
     if d.abs() > 0.01 {
@@ -193,33 +193,33 @@ fn set_temp(app: &mut App, passenger: bool, target: f32) {
     }
 }
 
-fn set_fan(app: &mut App, target: i32) {
+pub(crate) fn set_fan(app: &mut App, target: i32) {
     let cur = app.v.ac.fan as i32;
     if cur != target {
         app.cmd(ControlCommand::FanDelta((target - cur) as i8));
     }
 }
 
-fn set_seat(app: &mut App, passenger: bool, target: i32) {
+pub(crate) fn set_seat(app: &mut App, passenger: bool, target: i32) {
     let cur = if passenger { app.v.ac.seat_heat_passenger } else { app.v.ac.seat_heat_driver } as i32;
     if cur != target {
         app.cmd(ControlCommand::SeatHeatDelta { passenger, delta: (target - cur) as i8 });
     }
 }
 
-fn ensure_ac(app: &mut App, on: bool) {
+pub(crate) fn ensure_ac(app: &mut App, on: bool) {
     if app.v.ac.on != on {
         app.cmd(ControlCommand::ToggleAc);
     }
 }
 
-fn ensure_recirc(app: &mut App, on: bool) {
+pub(crate) fn ensure_recirc(app: &mut App, on: bool) {
     if app.v.ac.recirc != on {
         app.cmd(ControlCommand::ToggleRecirc);
     }
 }
 
-fn apply_scene(app: &mut App, idx: usize) {
+pub(crate) fn apply_scene(app: &mut App, idx: usize) {
     if app.read_only_source() {
         app.toast("只读数据源 · 快捷场景不可用");
         return;

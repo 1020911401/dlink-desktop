@@ -48,6 +48,10 @@ fn print_signals() {
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if flag(&args, "--version") || flag(&args, "-V") {
+        println!("dlink-desktop {} ({})", env!("CARGO_PKG_VERSION"), env!("DLINK_GIT_SHA"));
+        return Ok(());
+    }
     if flag(&args, "--help") || flag(&args, "-h") {
         println!(
             "dlink-desktop [--source mock|device|adb] [--serial S] [--protocol can|canfd]\n\
@@ -55,6 +59,20 @@ fn main() -> eframe::Result<()> {
              \x20             [--sim SECONDS] [--shot PATH] [--shot-wait FRAMES] [--size WxH]\n\
              \x20             [--fullscreen] [--max-seconds N] [--list-signals]"
         );
+        return Ok(());
+    }
+    if flag(&args, "--check-update") {
+        match dlink_desktop::update::fetch_latest() {
+            Ok(Some(l)) => {
+                let newer = dlink_desktop::update::is_newer(&l.tag, dlink_desktop::update::version());
+                println!("latest={} newer={} url={}", l.tag, newer, dlink_desktop::update::download_url(&l));
+            }
+            Ok(None) => println!("no releases yet"),
+            Err(e) => {
+                eprintln!("check failed: {e}");
+                std::process::exit(1);
+            }
+        }
         return Ok(());
     }
     if flag(&args, "--list-signals") {
