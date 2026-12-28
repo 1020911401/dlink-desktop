@@ -251,7 +251,8 @@ APK 内 UI 若显示「车桥未连接」：进「应用 → 桌面设置 → �
 |---|---|
 | 接口 | 任意 OpenAI 兼容 `/chat/completions`：默认 `https://api.deepseek.com/v1` + `deepseek-chat`（`AiConfig`，`ai.rs`） |
 | 配置 | `dlink.conf` 的 `ai_base= / ai_model= / ai_key=`（Android 应用私有目录）；PC 联调用环境变量 `DLINK_AI_KEY / DLINK_AI_BASE / DLINK_AI_MODEL` |
-| 协议 | system prompt 给出动作表 + 当前车况摘要（电量/续航/空调/天窗/挡位/当前页），要求模型**只回 JSON** `{"say":"…","actions":[…]}`；`parse_plan` 容忍 ```json 包裹/前后废话，未知 action 丢弃，数值范围夹紧 |
+| 接入方式（rig） | 走 **rig 0.47** 的经典 Agent：`OpenAIConfig::new(key)` 改 `base_url` → `.client().chat(model)`（显式 Chat Completions wire，绕过 OpenAI 方言默认的 `/responses`）→ `AgentBuilder::new(model).preamble(…).tool(×16).default_max_turns(6).build()`；后台线程里建 `tokio` current-thread runtime `block_on(agent.prompt())`。16 个 `#[derive(JsonSchema)]` 参数的工具（ac_temp / ac_on / fan / auto / recirc / defrost / seat_heat / scene / sunroof / sunshade / trunk / soc_target / soc_forced / page / launch / media）只把 `AiAction` 记进 `Arc<Mutex<Vec>>`，UI 线程再 `apply()` 真正执行 —— 模型调工具、我们执行、结果回传模型，最多 6 轮 |
+| 旧路径保留 | `request_openai_http()`（手写 `ureq` + content-JSON + `parse_plan`）留着做对照/降级；`parse_plan`/`apply` 未动，UI 与面板不变 |
 | 动作集（→ 现有 `ControlCommand`） | `ac_temp` / `ac_on` / `fan` / `auto` / `recirc` / `defrost` / `seat_heat` / `scene`(一键清凉…洗车) / `sunroof` / `sunshade` / `trunk` / `soc_target` / `soc_forced` / `page` / `launch`(map/music/dial) / `play` / `next` / `prev` |
 | 只读数据源 | `app.cmd` 的指令照旧被拦（弹「只读」提示），`apply` 只把真正生效的动作算进「已执行」 |
 | 无 key/断网 | 无 key 自动展开配置区并提示；请求失败在结果区显示原因，不卡界面 |
@@ -327,7 +328,7 @@ APK 内 UI 若显示「车桥未连接」：进「应用 → 桌面设置 → �
 ## 测试
 
 ```
-cargo test            # 仓库根目录：56 个测试
+cargo test            # 仓库根目录：57 个测试
 cargo test -p dlink-desktop --test ui_logic   # 24 个 headless 交互逻辑测试
 ```
 
@@ -344,6 +345,7 @@ cargo test -p dlink-desktop --test ui_logic   # 24 个 headless 交互逻辑测�
   - 主题：应用页分段按钮切浅色后调色板下一帧变浅；常用应用点击弹「正在打开 …」
 - **绘制回归（`tests/layout_bake.rs`、`tests/theme_glow.rs`）**：宽屏烘焙不丢右半卡片；`glow_in` 光晕网格顶点全部落在圆角矩形内（音乐封面方形光斑回归）
 - **更新与 AI（`tests/ai_update.rs`，8 例）**：语义化版本比较、Release JSON 解析 + gh-proxy 改写、```json 包裹/未知 action 丢弃/风量夹 0–7、无 key 不发请求、`apply` 把动作落到 mock 车况（温度 24 / 风量 5 / 座椅 2 / 天窗 40 / SOC 50 / 切页 / 暂停）、场景动作等价于空调面板、设置页「AI 助手」按钮 + Esc 关闭
+- **rig 工具调用（`tests/ai_rig.rs`，1 例）**：测试内起本机假 `/chat/completions` 服务（第一轮回两个 `tool_calls`：ac_temp 24 / fan 5，第二轮回最终文本），走真实 rig Agent 跑两轮，断言请求带 `tools`、第二轮带 `role:"tool"` 结果、`AiPlan` 的 say 与 actions 正确
 - **应用内直连与权限引导（`tests/link.rs`，7 例）**：假 `service` 脚本回 SOC 78 → `probe_with` 成功；权限被拒（stderr SecurityException）→ 失败并指路 dlink-bridge；`direct_connect_with` 成功后切到「车机」只读源；PC 无 `service` 命令时失败但不改源；点设置页「应用内直连」按钮能触发探测；第 6 例点「权限引导」打开弹层、打开时刷新开关状态、Esc 关闭；第 7 例点「设为默认桌面」「取消默认桌面」两按钮（PC 状态为未检测）
 
 ## 设计要点

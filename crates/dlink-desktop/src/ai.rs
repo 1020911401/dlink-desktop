@@ -184,8 +184,203 @@ pub fn state_summary(app: &App) -> String {
     )
 }
 
-/// 同步请求（后台线程里调用）：POST → 取 choices[0].message.content → parse_plan
+/// 同步请求（后台线程里调用）：用 **rig** 的经典 Agent + 标准 tool calling 跑一轮，
+/// 工具调用只把动作记进候选列表，返回后由 UI 线程 `apply()` 真正执行。
 pub fn request(cfg: &AiConfig, prompt: &str, summary: &str) -> Result<AiPlan, String> {
+    if !cfg.ready() {
+        return Err("还没有填 API key：点「配置」填写（DeepSeek 等 OpenAI 兼容接口）".into());
+    }
+    rig_backend::run(cfg, prompt, summary)
+}
+
+/// rig 接入层：`OpenAIConfig`（DeepSeek 等 OpenAI 兼容网关，走 `/chat/completions`）+ 16 个车控工具。
+mod rig_backend {
+    use super::{AiAction, AiConfig, AiPlan};
+    use rig::agent::AgentBuilder;
+    use rig::providers::openai::OpenAIConfig;
+    use rig::tool::{Tool, ToolContext};
+    use schemars::JsonSchema;
+    use serde::Deserialize;
+    use std::sync::{Arc, Mutex};
+
+    type Rec = Arc<Mutex<Vec<AiAction>>>;
+
+    #[derive(Debug, Deserialize, JsonSchema)]
+    struct AcTempArgs {
+        /// true = 副驾，false/省略 = 主驾
+        passenger: Option<bool>,
+        /// 目标温度 16–30 ℃
+        target: f64,
+    }
+    #[derive(Debug, Deserialize, JsonSchema)]
+    struct OnArgs {
+        on: bool,
+    }
+    #[derive(Debug, Deserialize, JsonSchema)]
+    struct FanArgs {
+        /// 风量 0–7（0=关风扇，7=最大）
+        level: u8,
+    }
+    #[derive(Debug, Deserialize, JsonSchema)]
+    struct SeatArgs {
+        passenger: Option<bool>,
+        /// 0–3 档，0=关
+        level: u8,
+    }
+    #[derive(Debug, Deserialize, JsonSchema)]
+    struct SceneArgs {
+        /// 一键清凉 / 一键温暖 / 小憩模式 / 洗车模式
+        name: String,
+    }
+    #[derive(Debug, Deserialize, JsonSchema)]
+    struct PctArgs {
+        /// 0–100
+        pct: f64,
+    }
+    #[derive(Debug, Deserialize, JsonSchema)]
+    struct TrunkArgs {
+        /// true=打开，false=关闭
+        open: bool,
+    }
+    #[derive(Debug, Deserialize, JsonSchema)]
+    struct ForcedArgs {
+        /// true=强制保电，false=智能保电
+        forced: bool,
+    }
+    #[derive(Debug, Deserialize, JsonSchema)]
+    struct PageArgs {
+        /// home / vehicle / apps / settings
+        name: String,
+    }
+    #[derive(Debug, Deserialize, JsonSchema)]
+    struct LaunchArgs {
+        /// map / music / dial
+        app: String,
+    }
+    #[derive(Debug, Deserialize, JsonSchema)]
+    struct MediaArgs {
+        /// play / pause / next / prev
+        action: String,
+    }
+
+    macro_rules! car_tool {
+        ($ty:ident, $name:literal, $desc:literal, $args:ty, |$a:ident| $mk:expr) => {
+            struct $ty {
+                rec: Rec,
+            }
+            impl Tool for $ty {
+                const NAME: &'static str = $name;
+                type Args = $args;
+                type Output = String;
+                type Error = std::io::Error;
+                fn description(&self) -> String {
+                    $desc.to_string()
+                }
+                fn parameters(&self) -> serde_json::Value {
+                    serde_json::to_value(schemars::schema_for!($args)).unwrap_or_else(|_| serde_json::json!({"type":"object"}))
+                }
+                async fn call(&self, _ctx: &mut ToolContext, args: Self::Args) -> Result<String, std::io::Error> {
+                    #[allow(unused_variables)]
+                    let $a = args;
+                    let act: Option<AiAction> = $mk;
+                    match act {
+                        Some(a) => {
+                            self.rec.lock().unwrap().push(a);
+                            Ok("ok".to_string())
+                        }
+                        None => Ok("unsupported".to_string()),
+                    }
+                }
+            }
+        };
+    }
+
+    car_tool!(AcTempTool, "ac_temp", "设置空调温度（主驾或副驾）", AcTempArgs, |a| Some(AiAction::AcTemp {
+        passenger: a.passenger.unwrap_or(false),
+        target: (a.target as f32).clamp(16.0, 30.0)
+    }));
+    car_tool!(AcOnTool, "ac_on", "打开或关闭空调", OnArgs, |a| Some(AiAction::AcOn(a.on)));
+    car_tool!(FanTool, "fan", "设置风量档位 0–7", FanArgs, |a| Some(AiAction::Fan(a.level.min(7))));
+    car_tool!(AutoTool, "auto", "打开或关闭自动空调 AUTO", OnArgs, |a| Some(AiAction::Auto(a.on)));
+    car_tool!(RecircTool, "recirc", "打开或关闭内循环", OnArgs, |a| Some(AiAction::Recirc(a.on)));
+    car_tool!(DefrostTool, "defrost", "打开或关闭前风挡除雾", OnArgs, |a| Some(AiAction::Defrost(a.on)));
+    car_tool!(SeatTool, "seat_heat", "设置座椅加热 0–3 档", SeatArgs, |a| Some(AiAction::SeatHeat {
+        passenger: a.passenger.unwrap_or(false),
+        level: a.level.min(3)
+    }));
+    car_tool!(SceneTool, "scene", "执行快捷场景：一键清凉 / 一键温暖 / 小憩模式 / 洗车模式", SceneArgs, |a| Some(AiAction::Scene(a.name)));
+    car_tool!(SunroofTool, "sunroof", "设置天窗开度 0–100%", PctArgs, |a| Some(AiAction::Sunroof((a.pct as f32).clamp(0.0, 100.0))));
+    car_tool!(SunshadeTool, "sunshade", "设置遮阳帘开度 0–100%", PctArgs, |a| Some(AiAction::Sunshade((a.pct as f32).clamp(0.0, 100.0))));
+    car_tool!(TrunkTool, "trunk", "打开或关闭后备箱", TrunkArgs, |a| Some(AiAction::Trunk(a.open)));
+    car_tool!(SocTargetTool, "soc_target", "设置保电目标 SOC 25–70%", PctArgs, |a| Some(AiAction::SocTarget((a.pct as f32).clamp(25.0, 70.0))));
+    car_tool!(SocForcedTool, "soc_forced", "切换智能保电 / 强制保电", ForcedArgs, |a| Some(AiAction::SocForced(a.forced)));
+    car_tool!(PageTool, "page", "切换桌面页面：home / vehicle / apps / settings", PageArgs, |a| match a.name.as_str() {
+        "home" => Some(AiAction::Page(0)),
+        "vehicle" => Some(AiAction::Page(1)),
+        "apps" => Some(AiAction::Page(2)),
+        "settings" => Some(AiAction::Page(3)),
+        _ => None
+    });
+    car_tool!(LaunchTool, "launch", "打开应用：map / music / dial", LaunchArgs, |a| match a.app.as_str() {
+        "map" | "music" | "dial" => Some(AiAction::Launch(a.app)),
+        _ => None
+    });
+    car_tool!(MediaTool, "media", "媒体控制：play / pause / next / prev", MediaArgs, |a| match a.action.as_str() {
+        "play" => Some(AiAction::Play(true)),
+        "pause" => Some(AiAction::Play(false)),
+        "next" => Some(AiAction::Next),
+        "prev" => Some(AiAction::Prev),
+        _ => None
+    });
+
+    pub fn run(cfg: &AiConfig, prompt: &str, summary: &str) -> Result<AiPlan, String> {
+        let rec: Rec = Arc::new(Mutex::new(Vec::new()));
+        let mut conf = OpenAIConfig::new(cfg.api_key.trim().to_string());
+        // 自定义网关地址（DeepSeek / Ollama / one-api …）：OpenAIConfig 的 base_url 直接改
+        conf.base_url = cfg.base_url.trim().trim_end_matches('/').to_string();
+        let client = conf.client();
+        // 显式走 Chat Completions wire（OpenAI 方言的 completion() 默认是 /responses，DeepSeek 不认）
+        let model = client.chat(cfg.model.trim().to_string());
+        let agent = AgentBuilder::new(model)
+            .preamble(format!("{}\n\n{}", super::SYSTEM_PROMPT_TOOLS_LINE, summary))
+            .default_max_turns(6)
+            .tool(AcTempTool { rec: rec.clone() })
+            .tool(AcOnTool { rec: rec.clone() })
+            .tool(FanTool { rec: rec.clone() })
+            .tool(AutoTool { rec: rec.clone() })
+            .tool(RecircTool { rec: rec.clone() })
+            .tool(DefrostTool { rec: rec.clone() })
+            .tool(SeatTool { rec: rec.clone() })
+            .tool(SceneTool { rec: rec.clone() })
+            .tool(SunroofTool { rec: rec.clone() })
+            .tool(SunshadeTool { rec: rec.clone() })
+            .tool(TrunkTool { rec: rec.clone() })
+            .tool(SocTargetTool { rec: rec.clone() })
+            .tool(SocForcedTool { rec: rec.clone() })
+            .tool(PageTool { rec: rec.clone() })
+            .tool(LaunchTool { rec: rec.clone() })
+            .tool(MediaTool { rec: rec.clone() })
+            .build();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("tokio runtime: {e}"))?;
+        let out = rt.block_on(async move {
+            let resp = agent.prompt(prompt).await.map_err(|e| format!("AI 请求失败：{e}"))?;
+            Ok::<String, String>(resp.output())
+        })?;
+        let actions = rec.lock().map(|g| g.clone()).unwrap_or_default();
+        Ok(AiPlan { say: out, actions })
+    }
+}
+
+/// tool calling 模式的系统提示（与旧 content-JSON 的 `SYSTEM_PROMPT` 区分）
+pub const SYSTEM_PROMPT_TOOLS_LINE: &str = "你是比亚迪宋 Pro DM-i 车机桌面的助手。用提供的工具执行用户的要求（可一次调多个），\
+不要编造工具之外的动作。动作都调用完后，用一句不超过 24 个字的中文回复用户（直接说结果，不要提工具名）。";
+
+/// 同步请求（后台线程里调用）：POST → 取 choices[0].message.content → parse_plan
+#[allow(dead_code)]
+pub fn request_openai_http(cfg: &AiConfig, prompt: &str, summary: &str) -> Result<AiPlan, String> {
     if !cfg.ready() {
         return Err("还没有填 API key：点「设置」填写（DeepSeek 等 OpenAI 兼容接口）".into());
     }
