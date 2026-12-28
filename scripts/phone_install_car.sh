@@ -83,5 +83,5 @@ fi
 adb -s "$ADDR" shell "am start -n com.dlink.desktop/android.app.NativeActivity" >/dev/null 2>&1 || true
 sleep 2
 echo "== 已启动，最近日志:"
-adb -s "$ADDR" logcat -d -t 80 2>/dev/null | grep -E "\[dlink\]|\[stats\]|AndroidRuntime" | tail -5 || true
+adb -s "$ADDR" logcat -d -t 300 2>/dev/null | grep -E "\[dlink\]|\[stats\]|\[bench\]|AndroidRuntime" | tail -8 || true
 echo "完成。"
