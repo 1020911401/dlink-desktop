@@ -304,8 +304,10 @@ APK 内 UI 若显示「车桥未连接」：进「应用 → 桌面设置 → �
 1. **只推一次文件**（电脑 + USB 连接手机）：`bash scripts/push_to_phone.sh`（注意 `/sdcard` 是 noexec + Android 16 分区存储：直接 `cp` 会被拒，实际用 base64 走 `run-as com.termux` 写进 `~/dlink`） → 把 `dlink-desktop.apk` / `dlink-desktop-home.apk` / `dlink-bridge` / `dlink-binder.jar` / `dlink-probe` / `phone_install_car.sh` 推到 `/sdcard/Download/dlink/`；手机装了 Termux 且有 root 时自动拷到 `~/dlink`
 2. **在车上用手机装**（Termux，`pkg install android-tools` 一次）：
    ```sh
-   cd ~/dlink && sh phone_install_car.sh              # dlink-probe --scan auto 自动找车机 → connect → bridge → install → start
+   cd ~/dlink && sh phone_install_car.sh              # 零参数一键：找车机 → 等授权重试 → 推 bridge → install → start → 打 GL 日志
+   sh phone_install_car.sh 192.168.43.5               # 指定 IP（扫不到时用）
    sh phone_install_car.sh 192.168.43.5 home          # 指定 IP + HOME 变体设为默认桌面
+   # Termux:Widget 桌面一键（把 scripts/termux-shortcuts/*.sh 拷到 ~/.shortcuts/）：点图标 = `sh phone_install_car.sh` / `auto home`
    ```
    - 车机端自动扫描：`dlink-probe --scan <前缀|auto>`（48 线程 TCP 5555；auto = **UDP connect 8.8.8.8 + getsockname 得本机出口 IP → 它的 /24**（libc FFI，不依赖 netlink——Android 16 应用读 `ip addr`/路由表被 SELinux 拒）+ 常见热点/车载网段 `192.168.43/137/42/1/0/10、172.20.10、10.0.0、10.10.0`；支持逗号多前缀）
    - 手机开热点给车机的场景：出口走蜂窝，推不出热点网段 → 手动传车机 IP
