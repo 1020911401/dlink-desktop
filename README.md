@@ -200,10 +200,18 @@ APK 内 UI 若显示「车桥未连接」：进「应用 → 桌面设置 → �
 | 卡片 | 内容 |
 |---|---|
 | 外观 | 主题三态（深色/浅色/自动）、6 个强调色预设 + 「自定义」（12 色相 × 鲜艳/柔和，点色块立即生效，写 `dlink.conf` 的 `accent=`） |
-| 数据源 | 演示模拟 / 车机信号切换 + 状态行（模拟时显示「模拟中」，车机时显示在线/离线） |
+| 数据源 | 演示模拟 / 车机信号切换 + 「应用内直连」+ 状态行（模拟时显示「模拟中」，车机时显示在线/离线） |
 | 保电设置 | 智能/强制保电、目标 SOC 25–70%（−/＋ 5% 步进，另有可点/可拖的滑条，拖动时每档只下发一次指令） |
 | 默认应用 | 默认地图 / 默认音乐 循环切换（Dock 与磁贴共用） |
 | 近 7 天能耗 | 7 根柱 + 今日高亮和「今天」标注、日均虚线 + 表头「日均 x.x」 |
+
+### 应用内直连车机数据（`link.rs`）
+
+设置页「数据源」里的 **应用内直连** 按钮：app 进程自己跑 `service call autoservice`（`Shell::local()`，不在 bridge/adb 里）探测一次 SOC——成功就把数据源切到 `SourceKind::OnDevice`（标签「车机 · CAN/CANFD」），失败把原因写回按钮下方那行（并在 toast 提示改用车机桥）。
+
+- 现实约束：app UID（u0_aXXX）调 `autoservice` 在多数 DiLink 固件会被拒（`BYDAUTO_*_GET` 是 signature 级，或 SELinux 不让 app 执行 `service`）。这段逻辑**不保证**能直接读到，只是把「能不能直连」当场验出来，能连就零依赖、连不上就照旧用 `dlink-bridge`（shell 身份）。
+- 探测在后台线程（`mpsc` + `poll_link()` 每帧 try_recv），不卡 UI；`Shell` 可注入（`direct_connect_with(shell)`）便于用假 `service` 脚本单测（`tests/link.rs` 5 例）。
+- 没做：在 app 里起 `dlink-bridge`（它本来就是要 shell 身份，app 拉起来也一样被 SELinux 拦）。
 
 ## 更新检查与自更新
 
@@ -303,7 +311,7 @@ APK 内 UI 若显示「车桥未连接」：进「应用 → 桌面设置 → �
 ## 测试
 
 ```
-cargo test            # 仓库根目录：49 个测试
+cargo test            # 仓库根目录：54 个测试
 cargo test -p dlink-desktop --test ui_logic   # 24 个 headless 交互逻辑测试
 ```
 
@@ -320,6 +328,7 @@ cargo test -p dlink-desktop --test ui_logic   # 24 个 headless 交互逻辑测�
   - 主题：应用页分段按钮切浅色后调色板下一帧变浅；常用应用点击弹「正在打开 …」
 - **绘制回归（`tests/layout_bake.rs`、`tests/theme_glow.rs`）**：宽屏烘焙不丢右半卡片；`glow_in` 光晕网格顶点全部落在圆角矩形内（音乐封面方形光斑回归）
 - **更新与 AI（`tests/ai_update.rs`，8 例）**：语义化版本比较、Release JSON 解析 + gh-proxy 改写、```json 包裹/未知 action 丢弃/风量夹 0–7、无 key 不发请求、`apply` 把动作落到 mock 车况（温度 24 / 风量 5 / 座椅 2 / 天窗 40 / SOC 50 / 切页 / 暂停）、场景动作等价于空调面板、设置页「AI 助手」按钮 + Esc 关闭
+- **应用内直连（`tests/link.rs`，5 例）**：假 `service` 脚本回 SOC 78 → `probe_with` 成功；权限被拒（stderr SecurityException）→ 失败并指路 dlink-bridge；`direct_connect_with` 成功后切到「车机」只读源；PC 无 `service` 命令时失败但不改源；点设置页「应用内直连」按钮能触发探测
 
 ## 设计要点
 

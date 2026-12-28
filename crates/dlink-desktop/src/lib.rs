@@ -8,6 +8,7 @@ pub mod acpanel;
 pub mod app;
 pub mod apps;
 pub mod launcher;
+pub mod link;
 pub mod settings;
 pub mod ai;
 pub mod chrome;

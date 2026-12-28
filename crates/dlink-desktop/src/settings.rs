@@ -142,6 +142,19 @@ pub fn draw(ui: &mut egui::Ui, cv: &Cv, app: &mut App) {
             }
         }
     }
+    // 应用内直连：app 进程里直接跑 service call autoservice（不经 bridge/adb）
+    {
+        let r = dr(400.0, 602.0, 178.0, 46.0);
+        let resp = hit(ui, cv, r, "src_direct");
+        let hn = theme::anim_bool(cv, resp.id.with("h"), resp.hovered(), 0.12);
+        let busy = app.link.busy;
+        cv.fill(r, 23.0, if busy { pal.chip_bg() } else { mix(pal.tile, pal.card_hi, hn + 0.25) });
+        cv.stroke(r, 23.0, with_alpha(pal.accent, 0.45 + 0.3 * hn), 1.0);
+        cv.text(r.center().x, r.center().y - 1.0, Align2::CENTER_CENTER, if busy { "直连中…" } else { "应用内直连" }, 16.0, false, pal.text);
+        if resp.clicked() && !busy {
+            app.direct_connect();
+        }
+    }
     let note = if app.read_only_source() && !app.src.online() {
         "未连上车机信号：车机 adb shell 里启动 dlink-bridge（127.0.0.1:45678），再点「车机信号」重连"
     } else if app.read_only_source() {
@@ -149,7 +162,11 @@ pub fn draw(ui: &mut egui::Ui, cv: &Cv, app: &mut App) {
     } else {
         "本地模拟：行驶循环 / 充电 / 空调 / 车门均可用鼠标与键盘操作"
     };
-    cv.text_fit(68.0, 670.0, Align2::LEFT_CENTER, note, 13.5, false, pal.text3, 824.0);
+    if let Some((msg, ok)) = &app.link.result {
+        cv.text_fit(68.0, 670.0, Align2::LEFT_CENTER, msg, 13.5, false, if *ok { pal.text2 } else { pal.warn }, 824.0);
+    } else {
+        cv.text_fit(68.0, 670.0, Align2::LEFT_CENTER, note, 13.5, false, pal.text3, 824.0);
+    }
 
     // ================= 保电设置（DM-i 能量管理） =================
     let c5 = dr(40.0, 714.0, 880.0, 216.0);

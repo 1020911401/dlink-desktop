@@ -206,6 +206,8 @@ pub struct App {
     pub ai: ai::AiUi,
     /// 检查更新状态
     pub upd: crate::update::UpdateUi,
+    /// 应用内直连车机（service call）状态
+    pub link: crate::link::LinkUi,
     /// 三指手势跟踪（活动触点、三指中心起点/最后位置、本轮是否出现过三指）
     touches: std::collections::BTreeMap<u64, egui::Pos2>,
     tf_start: Option<egui::Pos2>,
@@ -399,6 +401,7 @@ impl App {
             prefs,
             ai: ai_ui,
             upd: Default::default(),
+            link: Default::default(),
             maps: launcher::map_candidates(),
             musics: launcher::music_candidates(),
             trunk_confirm: None,
@@ -786,6 +789,7 @@ impl App {
         // 后台线程（AI 请求 / 检查更新）结果轮询（无锁 try_recv）
         self.poll_ai();
         self.poll_update();
+        self.poll_link();
         let raw_dt_in = ctx.input(|i| i.stable_dt);
         // 休眠/后台回来（息屏、切走再回来）：间隔 > 5s 视为唤醒，清掉残留瞬时状态并立刻全速重绘 1.5s
         let woke = raw_dt_in > 5.0;
@@ -842,6 +846,7 @@ impl App {
             || self.frame <= 3
             || self.ai.open
             || self.ai.busy
+            || self.link.busy
             || self.upd.state == crate::update::UpdState::Checking;
         if animating && self.v.ac.on {
             self.fan_angle += dt * (1.2 + self.v.ac.fan as f32 * 0.9);
