@@ -249,8 +249,9 @@ APK 内 UI 若显示「车桥未连接」：进「应用 → 桌面设置 → �
 
 | 项 | 说明 |
 |---|---|
-| 接口 | 任意 OpenAI 兼容 `/chat/completions`：默认 `https://api.deepseek.com/v1` + `deepseek-chat`（`AiConfig`，`ai.rs`） |
+| 接口 | 任意 OpenAI 兼容 `/chat/completions`：默认 `https://api.deepseek.com/v1` + `deepseek-chat`（`AiConfig`，`ai.rs`）。**OpenCode** 也能直连：`https://opencode.ai/inference/openai/v1`（Zen 按量付费）或 `https://opencode.ai/inference/go/openai/v1`（Go）；Key 用控制台 `oc_sk_…`，模型填 `claude-haiku-5-5` / `gpt-5.1-codex` / `minimax-m3` 等（免费层级模型对 harness 一律 403，须付费或 Go） |
 | 配置 | `dlink.conf` 的 `ai_base= / ai_model= / ai_key=`（Android 应用私有目录）；PC 联调用环境变量 `DLINK_AI_KEY / DLINK_AI_BASE / DLINK_AI_MODEL` |
+| OpenCode Zen / Go | `ai.rs::opencode_route(base_url)` 命中 `opencode.ai` 时改走 rig 0.47 内置方言：`opencode::new(key)`（Zen）/ `opencode::go_new(key)`（Go，**自动带 `x-opencode-session`**，网关缺这个头会 400 `MissingSessionID`）；方言自带 `/openai/v1/chat/completions` 路径。回归测试 `tests/ai_opencode.rs`：路由识别 + 假服务器抓头（`x-opencode-session`、Bearer、路径） |
 | 接入方式（rig） | 走 **rig 0.47** 的经典 Agent：`OpenAIConfig::new(key)` 改 `base_url` → `.client().chat(model)`（显式 Chat Completions wire，绕过 OpenAI 方言默认的 `/responses`）→ `AgentBuilder::new(model).preamble(…).tool(×16).default_max_turns(6).build()`；后台线程里建 `tokio` current-thread runtime `block_on(agent.prompt())`。16 个 `#[derive(JsonSchema)]` 参数的工具（ac_temp / ac_on / fan / auto / recirc / defrost / seat_heat / scene / sunroof / sunshade / trunk / soc_target / soc_forced / page / launch / media）只把 `AiAction` 记进 `Arc<Mutex<Vec>>`，UI 线程再 `apply()` 真正执行 —— 模型调工具、我们执行、结果回传模型，最多 6 轮 |
 | 旧路径保留 | `request_openai_http()`（手写 `ureq` + content-JSON + `parse_plan`）留着做对照/降级；`parse_plan`/`apply` 未动，UI 与面板不变 |
 | 动作集（→ 现有 `ControlCommand`） | `ac_temp` / `ac_on` / `fan` / `auto` / `recirc` / `defrost` / `seat_heat` / `scene`(一键清凉…洗车) / `sunroof` / `sunshade` / `trunk` / `soc_target` / `soc_forced` / `page` / `launch`(map/music/dial) / `play` / `next` / `prev` |

@@ -61,6 +61,18 @@ impl AiConfig {
     }
 }
 
+/// 识别 OpenCode 网关：`Some(true)` = Go（需要 `x-opencode-session`），`Some(false)` = Zen 按量付费，
+/// `None` = 其他 OpenAI 兼容网关（DeepSeek / Ollama / one-api …）。
+/// 用户照 opencode 文档填 `https://opencode.ai/inference/openai/v1`（Zen）
+/// 或 `https://opencode.ai/inference/go/openai/v1`（Go）都能命中。
+pub fn opencode_route(base_url: &str) -> Option<bool> {
+    let b = base_url.trim().trim_end_matches('/');
+    if !b.contains("opencode.ai") {
+        return None;
+    }
+    Some(b.contains("/inference/go/") || b.ends_with("/inference/go"))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum AiAction {
     AcTemp { passenger: bool, target: f32 },
@@ -195,7 +207,7 @@ pub fn request(cfg: &AiConfig, prompt: &str, summary: &str) -> Result<AiPlan, St
 
 /// rig 接入层：`OpenAIConfig`（DeepSeek 等 OpenAI 兼容网关，走 `/chat/completions`）+ 16 个车控工具。
 mod rig_backend {
-    use super::{AiAction, AiConfig, AiPlan};
+    use super::{opencode_route, AiAction, AiConfig, AiPlan};
     use rig::agent::AgentBuilder;
     use rig::providers::openai::OpenAIConfig;
     use rig::tool::{Tool, ToolContext};
@@ -335,10 +347,21 @@ mod rig_backend {
 
     pub fn run(cfg: &AiConfig, prompt: &str, summary: &str) -> Result<AiPlan, String> {
         let rec: Rec = Arc::new(Mutex::new(Vec::new()));
-        let mut conf = OpenAIConfig::new(cfg.api_key.trim().to_string());
-        // 自定义网关地址（DeepSeek / Ollama / one-api …）：OpenAIConfig 的 base_url 直接改
-        conf.base_url = cfg.base_url.trim().trim_end_matches('/').to_string();
-        let client = conf.client();
+        let key = cfg.api_key.trim();
+        let base = cfg.base_url.trim().trim_end_matches('/');
+        // OpenCode Zen / Go 用 rig 0.47 内置方言建客户端：
+        //  - Go 方言会自动带 `x-opencode-session`（网关硬要求，缺了 400 MissingSessionID）
+        //  - 方言自带 base URL 与 `/openai/v1/chat/completions` 路径，用户照文档填 base_url 就行
+        let client = match opencode_route(base) {
+            Some(true) => rig::providers::opencode::go_new(key),
+            Some(false) => rig::providers::opencode::new(key),
+            None => {
+                let mut conf = OpenAIConfig::new(key.to_string());
+                // 自定义网关地址（DeepSeek / Ollama / one-api …）：OpenAIConfig 的 base_url 直接改
+                conf.base_url = base.to_string();
+                conf.client()
+            }
+        };
         // 显式走 Chat Completions wire（OpenAI 方言的 completion() 默认是 /responses，DeepSeek 不认）
         let model = client.chat(cfg.model.trim().to_string());
         let agent = AgentBuilder::new(model)
@@ -813,6 +836,6 @@ pub fn panel(ui: &mut egui::Ui, cv: &theme::Cv, app: &mut App) {
                 app.save_prefs();
             }
         }
-        cv.text(264.0, 772.0, Align2::LEFT_CENTER, "默认 DeepSeek：https://api.deepseek.com/v1 · deepseek-chat；也兼容任何 OpenAI 兼容接口。Key 只存在本机 dlink.conf", 14.0, false, pal.text3);
+        cv.text(264.0, 772.0, Align2::LEFT_CENTER, "DeepSeek：https://api.deepseek.com/v1 ；OpenCode：https://opencode.ai/inference/openai/v1 或 …/go/openai/v1（Key 存本机 dlink.conf）", 14.0, false, pal.text3);
     }
 }
