@@ -249,6 +249,13 @@ APK 内 UI 若显示「车桥未连接」：进「应用 → 桌面设置 → �
 
 **没做的事（取舍）**：应用内直接调 `PackageInstaller` / `content://` 安装需要 Java `FileProvider`（本 APK 无 Java 代码、只有 `android.app.NativeActivity`），所以新版下载走系统浏览器 + 用户点安装；这是 Android 系统本身也要求的确认步骤。
 
+## 更新（应用内直接更新 + GitHub Release）
+
+- 版本号来自 `Cargo.toml`（当前 **0.1.1**，APK manifest `versionCode=2`）；车机设置页「检查更新」调 GitHub `releases/latest`，比较 tag 与当前版本。
+- **一键更新（Android）**：点「下载新版」→ 后台线程用 ureq 下载 APK 到 `/sdcard/Android/data/com.dlink.desktop/files/update.apk`（app 外部私有目录，shell 可读）→ 经 bridge 发 `install <path>` → bridge 以 shell 身份执行 `pm install -r <path>` 并回 `ok` / `err …`（`safe_apk_path` 白名单防注入）。bridge 不在或拿不到目录 → 回退打开浏览器下载（旧行为）。`upd.state` 新增 `Downloading`，`poll_update` 同时轮询 `dl_rx`。
+- 发布流程：`cargo build --target aarch64-linux-android --features android` → `python scripts/build_apk.py`（+ `--home`）→ 打 tag `vX.Y.Z` 并 `gh release create vX.Y.Z dist/dlink-desktop.apk ...`（asset 名以 `.apk` 结尾，`parse_release` 取第一个）。
+- 注意：**旧版（0.1.0 及以前）没带这个通道**，先在车上更新到 0.1.1 一次（浏览器/脚本推），之后就能应用内直接更新。
+
 ## AI 指令助手
 
 点设置页 `AI 助手` 打开弹层（`DLINK_DEMO_AI=1` 启动即开）：一行快捷指令 chips（不用打字）、输入框 + 发送、结果区（模型回复 + 已执行动作 chips）、`配置 API` 里的接口地址 / 模型 / API Key。

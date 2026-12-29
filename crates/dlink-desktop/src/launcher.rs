@@ -114,6 +114,19 @@ pub fn launch_package(pkg: &str) -> bool {
 }
 
 /// 打开系统拨号盘（蓝牙电话入口）
+/// 应用外部私有目录（`/sdcard/Android/data/com.dlink.desktop/files`）：app 能写、bridge（shell 身份）能读，
+/// 用来放自更新下载的 update.apk。非 Android / 拿不到 → None。
+pub fn external_files_dir() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        jni_impl::external_files_dir()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
 /// 卡片（窗口）方式启动：`ActivityOptions.setLaunchBounds(Rect)`（居中 card_w×card_h 像素）。
 /// 仅当车机 ROM 打开 freeform / 多窗口能力时生效；不支持时系统一般会忽略 bounds，等同全屏（仍能打开）。
 pub fn launch_package_in_card(pkg: &str, card_w: i32, card_h: i32) -> bool {
@@ -404,6 +417,22 @@ mod jni_impl {
         let ok = r.unwrap_or(false);
         eprintln!("[dlink] launch_pkg {pkg} -> {ok}");
         ok
+    }
+
+    pub fn external_files_dir() -> Option<String> {
+        with_activity(|env, activity| {
+            let f = env
+                .call_method(activity, "getExternalFilesDir", "(Ljava/lang/String;)Ljava/io/File;", &[JValue::Object(&JObject::null())])
+                .ok()?
+                .l()
+                .ok()?;
+            if f.as_raw().is_null() {
+                return None;
+            }
+            let p = env.call_method(&f, "getAbsolutePath", "()Ljava/lang/String;", &[]).ok()?.l().ok()?;
+            let js = jni::objects::JString::from(p);
+            env.get_string(&js).ok().map(String::from)
+        })
     }
 
     /// 屏幕像素尺寸：Resources.getDisplayMetrics() → widthPixels/heightPixels

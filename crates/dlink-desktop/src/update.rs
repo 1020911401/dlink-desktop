@@ -2,8 +2,9 @@
 //!
 //! - 版本号来自 `Cargo.toml`（`env!("CARGO_PKG_VERSION")`），构建短 sha 由 `build.rs` 注入。
 //! - 车机直连 github.com 常被重置：下载地址自动套 `gh-proxy.com` 镜像，交给系统浏览器/下载器。
-//! - 自更新：Android 通过 `launcher::open_url` 调起系统浏览器下载 APK，用户在通知栏点「安装」
-//!   （应用内直接调 PackageInstaller 需要 FileProvider/content:// 授权，见 README「更新」）。
+//! - 自动更新（应用内直接装）：Android 上下载 APK 到外部私有目录
+//!   `/sdcard/Android/data/com.dlink.desktop/files/update.apk` → 经 bridge（shell 身份）
+//!   发 `install <path>` → bridge 执行 `pm install -r <path>`；bridge 不在/失败时回退浏览器下载。
 
 use super::app::App;
 use std::sync::mpsc;
@@ -122,6 +123,8 @@ pub fn fetch_latest() -> Result<Option<Latest>, String> {
 pub enum UpdState {
     Idle,
     Checking,
+    /// 正在下载 APK 并经 bridge 安装
+    Downloading,
     /// 已是最新（或没有任何 Release）
     Fresh(String),
     /// 有新版本
@@ -132,11 +135,15 @@ pub enum UpdState {
 pub struct UpdateUi {
     pub state: UpdState,
     pub rx: Option<mpsc::Receiver<Result<Option<Latest>, String>>>,
+    /// 应用内更新（下载 + bridge 安装）后台线程结果：Ok(msg) / Err(reason)
+    pub dl_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    /// 正在下载的目标 tag（成功后写进状态文字）
+    pub pending_tag: Option<String>,
 }
 
 impl Default for UpdateUi {
     fn default() -> Self {
-        Self { state: UpdState::Idle, rx: None }
+        Self { state: UpdState::Idle, rx: None, dl_rx: None, pending_tag: None }
     }
 }
 
@@ -146,6 +153,7 @@ impl UpdateUi {
         match &self.state {
             UpdState::Idle => (format!("当前版本 v{}", version()), true),
             UpdState::Checking => ("正在检查更新…".to_string(), true),
+            UpdState::Downloading => ("正在下载并安装新版本…".to_string(), true),
             UpdState::Fresh(tag) => (format!("已是最新版本（{tag}）"), true),
             UpdState::Newer(l) => (format!("发现新版本 {}，点「下载新版」", l.tag), false),
             UpdState::Failed(e) => (format!("检查失败：{e}"), false),
@@ -167,40 +175,86 @@ impl App {
         self.toast("正在检查更新…");
     }
 
-    /// 每帧调用：后台线程返回后切换状态（轻量，无锁）。
+    /// 每帧调用：后台线程返回后切换状态（轻量，无锁）。检查更新 + 应用内下载安装两条线。
     pub fn poll_update(&mut self) {
-        let Some(rx) = &self.upd.rx else { return };
-        let got = match rx.try_recv() {
-            Ok(v) => v,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => Err("检查线程异常退出".to_string()),
-        };
-        self.upd.rx = None;
-        self.upd.state = match got {
-            Err(e) => {
-                self.toast("检查更新失败");
-                UpdState::Failed(e)
-            }
-            Ok(None) => {
-                self.toast("还没有发布版本");
-                UpdState::Fresh("暂无 Release".to_string())
-            }
-            Ok(Some(l)) => {
-                if is_newer(&l.tag, version()) {
-                    self.toast(format!("发现新版本 {}", l.tag));
-                    UpdState::Newer(l)
-                } else {
-                    self.toast("已是最新版本");
-                    UpdState::Fresh(l.tag)
+        if let Some(rx) = &self.upd.rx {
+            match rx.try_recv() {
+                Ok(got) => {
+                    self.upd.rx = None;
+                    self.upd.state = match got {
+                        Err(e) => {
+                            self.toast("检查更新失败");
+                            UpdState::Failed(e)
+                        }
+                        Ok(None) => {
+                            self.toast("还没有发布版本");
+                            UpdState::Fresh("暂无 Release".to_string())
+                        }
+                        Ok(Some(l)) => {
+                            if is_newer(&l.tag, version()) {
+                                self.toast(format!("发现新版本 {}", l.tag));
+                                UpdState::Newer(l)
+                            } else {
+                                self.toast("已是最新版本");
+                                UpdState::Fresh(l.tag)
+                            }
+                        }
+                    };
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.upd.rx = None;
+                    self.upd.state = UpdState::Failed("检查线程异常退出".to_string());
                 }
             }
-        };
+        }
+        if let Some(rx) = &self.upd.dl_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.upd.dl_rx = None;
+                    let tag = self.upd.pending_tag.take().unwrap_or_default();
+                    match res {
+                        Ok(_) => {
+                            self.upd.state = UpdState::Fresh(format!("已安装 {tag}"));
+                            self.toast(format!("已更新到 {tag}，重新打开应用即生效"));
+                        }
+                        Err(e) => {
+                            self.upd.state = UpdState::Failed(format!("更新失败：{e}"));
+                            self.toast("更新失败（详见设置页提示）");
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.upd.dl_rx = None;
+                }
+            }
+        }
     }
 
-    /// 打开新版本下载（Android：系统浏览器/下载器；PC：打印链接并弹 toast）。
+    /// 应用内更新：Android 下载 APK 到外部私有目录 → 让 bridge 执行 `pm install -r`；
+    /// 拿不到目录时回退打开浏览器下载（旧行为）；PC 只打印链接。
     pub fn open_update_download(&mut self) {
         let UpdState::Newer(l) = &self.upd.state else { return };
+        if self.upd.dl_rx.is_some() {
+            return;
+        }
         let url = download_url(l);
+        let tag = l.tag.clone();
+        let _ = &tag; // 非 Android 构建用不到（只打印链接）
+        #[cfg(target_os = "android")]
+        if let Some(dir) = crate::launcher::external_files_dir() {
+            let dest = format!("{dir}/update.apk");
+            let (tx, rx) = mpsc::channel();
+            self.upd.dl_rx = Some(rx);
+            self.upd.pending_tag = Some(tag.clone());
+            self.upd.state = UpdState::Downloading;
+            self.toast(format!("开始下载 {tag}…"));
+            std::thread::spawn(move || {
+                let _ = tx.send(download_and_install(&url, &dest));
+            });
+            return;
+        }
         let opened = crate::launcher::open_url(&url);
         if opened {
             self.toast("已打开下载链接，下载完在通知栏点安装");
@@ -209,4 +263,52 @@ impl App {
             self.toast("PC 预览：链接已打印到控制台");
         }
     }
+}
+
+/// 让 bridge（shell 身份）执行 `pm install -r <path>`：app 自己是 u0_a* 没有 INSTALL_PACKAGES。
+/// bridge 在 127.0.0.1:45678 收到 `install <path>` → `pm install -r` → 回 `ok` / `err …`。
+pub fn bridge_install(path: &str) -> Result<String, String> {
+    bridge_install_at(path, "127.0.0.1:45678")
+}
+
+/// 同上，指定 bridge 地址（测试用）
+pub fn bridge_install_at(path: &str, addr: &str) -> Result<String, String> {
+    use std::io::{BufRead, BufReader, Write};
+    let addr: std::net::SocketAddr = addr.parse().map_err(|e| format!("{e}"))?;
+    let mut s = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500))
+        .map_err(|e| format!("连不上 bridge（{e}），先确认 bridge 在跑"))?;
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(120)));
+    s.write_all(format!("install {path}\n").as_bytes()).map_err(|e| format!("写 bridge 失败：{e}"))?;
+    let _ = s.flush();
+    let mut line = String::new();
+    let mut r = BufReader::new(s);
+    let n = r.read_line(&mut line).map_err(|e| format!("等安装结果失败：{e}"))?;
+    let line = line.trim();
+    if n == 0 {
+        return Err("bridge 无回应".to_string());
+    }
+    if line == "ok" {
+        Ok("ok".to_string())
+    } else {
+        Err(line.trim_start_matches("err").trim().to_string())
+    }
+}
+
+/// 下载 APK 到 `dest`（app 外部私有目录，shell 可读）→ 交给 bridge 安装。
+#[cfg(target_os = "android")]
+fn download_and_install(url: &str, dest: &str) -> Result<String, String> {
+    let _ = std::fs::remove_file(dest);
+    let resp = ureq::get(url)
+        .set("User-Agent", "dlink-desktop")
+        .timeout(std::time::Duration::from_secs(180))
+        .call()
+        .map_err(|e| format!("下载失败：{e}"))?;
+    let mut f = std::fs::File::create(dest).map_err(|e| format!("建文件失败：{e}"))?;
+    std::io::copy(&mut resp.into_reader(), &mut f).map_err(|e| format!("写文件失败：{e}"))?;
+    drop(f);
+    let len = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+    if len < 1_000_000 {
+        return Err(format!("下载文件太小（{len} B）"));
+    }
+    bridge_install(dest)
 }

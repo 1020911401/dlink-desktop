@@ -206,3 +206,29 @@ fn settings_ai_button_opens_panel_and_esc_closes() {
     frame(&ctx, &mut app, &mut t, vec![]);
     assert!(!app.ai.open, "Esc 应关闭 AI 面板");
 }
+
+/// 应用内更新的安装通道：给 bridge 发 `install <path>`，解析 `ok` / `err …`。
+#[test]
+fn bridge_install_sends_path_and_parses_ok_err() {
+    use std::io::{BufRead, BufReader, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let h = std::thread::spawn(move || {
+        for reply in ["ok\n", "err INSTALL_FAILED_VERSION_DOWNGRADE\n"] {
+            let (mut s, _) = l.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+            assert!(line.starts_with("install "), "bridge 应收到 install <path>，实际: {line:?}");
+            s.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    let r1 = dlink_desktop::update::bridge_install_at("/sdcard/Android/data/com.dlink.desktop/files/update.apk", &addr);
+    assert_eq!(r1, Ok("ok".to_string()));
+    let r2 = dlink_desktop::update::bridge_install_at("/x.apk", &addr);
+    assert!(r2.is_err(), "err 应转成 Err");
+    assert!(r2.unwrap_err().contains("VERSION_DOWNGRADE"));
+    h.join().unwrap();
+    // 连不上时要给明确错误（不是 panic）
+    let bad = dlink_desktop::update::bridge_install_at("/x.apk", "127.0.0.1:1");
+    assert!(bad.unwrap_err().contains("bridge"));
+}

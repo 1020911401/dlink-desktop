@@ -230,12 +230,50 @@ impl Reader {
     }
 }
 
+/// 只允许安装 .apk，且路径里不能有 shell 元字符（防命令注入）
+fn safe_apk_path(path: &str) -> bool {
+    let p = path.trim();
+    p.ends_with(".apk")
+        && p.len() > 4
+        && p.len() < 256
+        && p.starts_with('/')
+        && !p.contains(|c: char| ";&|`$\"'\\\n\r ()<>*?!{}[]".contains(c))
+}
+
 fn handle(mut stream: TcpStream, shared: Arc<Mutex<String>>) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
     let mut req = String::new();
     let mut r = BufReader::new(&stream);
     let _ = r.read_line(&mut req);
     let req = req.trim();
+    // 应用内直接更新：`install /path/to/x.apk` → shell 身份 `pm install -r`（app 进程是 u0_a*，装不了 APK）
+    if let Some(path) = req.strip_prefix("install ") {
+        let path = path.trim();
+        if !safe_apk_path(path) {
+            let _ = stream.write_all(b"err bad_path\n");
+            let _ = stream.flush();
+            return;
+        }
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("pm install -r '{path}' 2>&1"))
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                let _ = stream.write_all(b"ok\n");
+            }
+            Ok(o) => {
+                let msg = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+                let one = msg.lines().rev().find(|l| l.contains("Failure") || l.contains("Error")).unwrap_or(msg.lines().last().unwrap_or("pm install 失败"));
+                let _ = stream.write_all(format!("err {}\n", one.trim()).as_bytes());
+            }
+            Err(e) => {
+                let _ = stream.write_all(format!("err spawn: {e}\n").as_bytes());
+            }
+        }
+        let _ = stream.flush();
+        return;
+    }
     // 媒体控制：`media next|prev|play|pause|toggle` → input keyevent（shell 身份可按全局媒体键）
     if let Some(cmd) = req.strip_prefix("media ") {
         let key = match cmd.trim() {
@@ -436,6 +474,18 @@ mod tests {
 
     const DUMP_PAUSED: &str = "  state=PlaybackState {state=2(PAUSED), position=43000, speed=0.0}\n\
     metadata: size=4, description=晴天, 周杰伦\n";
+
+    #[test]
+    fn safe_apk_path_whitelist() {
+        assert!(safe_apk_path("/sdcard/Android/data/com.dlink.desktop/files/update.apk"));
+        assert!(safe_apk_path("/data/local/tmp/x.apk"));
+        assert!(!safe_apk_path("/data/local/tmp/x.zip"));
+        assert!(!safe_apk_path("/tmp/a.apk; rm -rf /"));
+        assert!(!safe_apk_path("/tmp/a b.apk"));
+        assert!(!safe_apk_path("relative.apk"));
+        assert!(!safe_apk_path("/tmp/$x.apk"));
+        assert!(!safe_apk_path(".apk"));
+    }
 
     #[test]
     fn parse_media_dump_finds_playing_session() {

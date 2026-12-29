@@ -2095,14 +2095,14 @@ dependencies = [
 
 [[package]]
 name = "dlink-bridge"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dlink-signals",
 ]
 
 [[package]]
 name = "dlink-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "dlink-signals",
@@ -2122,14 +2122,14 @@ dependencies = [
 
 [[package]]
 name = "dlink-probe"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dlink-signals",
 ]
 
 [[package]]
 name = "dlink-signals"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "document-features"

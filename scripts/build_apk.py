@@ -37,8 +37,8 @@ KS_PASS = os.environ.get("DLINK_KS_PASS", "android")  # 可用环境变量覆盖
 MANIFEST = """<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.dlink.desktop"
-    android:versionCode="1"
-    android:versionName="0.1.0">
+    android:versionCode="2"
+    android:versionName="0.1.1">
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="28" />
     <!-- AI 请求 / 检查更新 / 读车桥 127.0.0.1:45678 都需要 INTERNET（loopback socket 也要） -->
     <uses-permission android:name="android.permission.INTERNET" />
