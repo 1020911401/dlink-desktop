@@ -197,6 +197,8 @@ APK 内 UI 若显示「车桥未连接」：进「应用 → 桌面设置 → �
 
 **BYD 原生底栏避让（`bottom_inset`）**：车机上 BYD 自带的底部系统栏（返回/主页/多任务/相机/空调 OFF…）是系统窗口，盖在我们 Dock 上面、第三方桌面藏不掉。`dlink.conf` 的 `bottom_inset=N`（设计像素，按 1080 高换算；**车机默认 90**、PC 0，环境变量 `DLINK_BOTTOM_INSET` 可覆盖，上限 300）会把整页等比缩进 `1080-N` 的高度、底部条涂背景色 → Dock 抬到系统栏之上（`app.rs::usable_rect`）。位置对不齐就改这个值：填 0 关闭、被测到挡多少就填多少。
 
+**卡片式打开 App（`app_bounds`）**：`dlink.conf` 的 `app_bounds=宽x高`（真实像素，如 `1200x760`，空=全屏；环境变量 `DLINK_APP_BOUNDS`）→ 在桌面点地图/音乐时走 `launcher::launch_package_in_card`（`ActivityOptions.makeBasic().setLaunchBounds(Rect)` 居中卡片 + `startActivity(intent, bundle)`）；车机 ROM 没开 freeform 时系统会忽略 bounds（仍全屏），失败自动回退普通 startActivity。**车机上调参不用改 APK**：`adb shell "echo bottom_inset=120 > /data/local/tmp/dlink_ui.conf"`（每行 key=value，覆盖 dlink.conf；`bottom_inset` / `app_bounds` / `anim_fps` 等都行），重启应用生效。
+
 **首页真实数据来源（bridge）**：地图壁纸模式下**轻点地图卡片**（除右上切换钮）→ 打开默认地图 App（`launch_map`，如高德地图车机版）；音乐卡在 bridge 行带 `mt/ma/mp/mpos` 时显示车机**真实媒体**（`dumpsys media_session` 抓的 歌名/艺人/播放中/位置，总时长未知显示 `--:--`、进度条不可拖），上一首/播放/下一首走 bridge 的 `media next|prev|toggle`（`input keyevent 87/88/85`）；bridge 没带媒体字段时回落到内置演示歌单。
 
 ## 设置页（page 3）

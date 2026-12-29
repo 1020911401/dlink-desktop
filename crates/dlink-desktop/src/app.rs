@@ -338,6 +338,15 @@ fn load_prefs() -> Prefs {
     if let Ok(s) = std::fs::read_to_string(PREFS_PATH) {
         p = parse_prefs(&s);
     }
+    // 车机上调参覆盖文件（adb shell 就能写，app 只要读）：每行 key=value，覆盖 dlink.conf
+    //   adb shell "echo bottom_inset=120 > /data/local/tmp/dlink_ui.conf"
+    //   adb shell "echo app_bounds=1200x760 >> /data/local/tmp/dlink_ui.conf"
+    #[cfg(target_os = "android")]
+    if let Ok(s) = std::fs::read_to_string("/data/local/tmp/dlink_ui.conf") {
+        for line in s.lines() {
+            apply_pref_line(&mut p, line);
+        }
+    }
     // 环境变量覆盖（PC 联调 / 车机上临时 A/B：adb shell setprop 不行，得用 conf 或重装带 env 的启动）
     if let Ok(f) = std::env::var("DLINK_ANIM_FPS") {
         if let Ok(n) = f.trim().parse::<u64>() {
