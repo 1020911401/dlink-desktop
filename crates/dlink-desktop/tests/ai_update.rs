@@ -232,3 +232,18 @@ fn bridge_install_sends_path_and_parses_ok_err() {
     let bad = dlink_desktop::update::bridge_install_at("/x.apk", "127.0.0.1:1");
     assert!(bad.unwrap_err().contains("bridge"));
 }
+
+/// 资产选择：GitHub 返回的 assets 里 home 变体排前面时，仍应该选主包 `dlink-desktop.apk`。
+#[test]
+fn parse_release_prefers_primary_apk_over_home_variant() {
+    let json = r#"{"tag_name":"v0.1.1","html_url":"https://x","body":"n","assets":[
+        {"name":"dlink-desktop-home.apk","browser_download_url":"https://x/home.apk"},
+        {"name":"dlink-desktop.apk","browser_download_url":"https://x/main.apk"},
+        {"name":"notes.txt","browser_download_url":"https://x/notes.txt"}]}"#;
+    let l = dlink_desktop::update::parse_release(json).expect("parse");
+    assert_eq!(l.tag, "v0.1.1");
+    assert_eq!(l.apk_url, "https://x/main.apk");
+    // 没有主包名时回退第一个 .apk
+    let json2 = r#"{"tag_name":"v0.1.2","assets":[{"name":"foo.apk","browser_download_url":"https://x/foo.apk"}]}"#;
+    assert_eq!(dlink_desktop::update::parse_release(json2).unwrap().apk_url, "https://x/foo.apk");
+}

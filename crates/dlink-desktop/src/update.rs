@@ -42,16 +42,18 @@ pub fn parse_release(json: &str) -> Result<Latest, String> {
         .to_string();
     let html_url = v.get("html_url").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let notes = v.get("body").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    // 优先取名字正好是 `dlink-desktop.apk` 的资产；否则取第一个 .apk。
+    // （GitHub API 返回的 assets 顺序不保证；`dlink-desktop-home.apk` 按字母排会在前面，不能让它劫持更新）。
+    let name = |a: &serde_json::Value| -> String {
+        a.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string()
+    };
     let apk_url = v
         .get("assets")
         .and_then(|a| a.as_array())
         .and_then(|arr| {
-            arr.iter().find(|a| {
-                a.get("name")
-                    .and_then(|n| n.as_str())
-                    .map(|n| n.ends_with(".apk"))
-                    .unwrap_or(false)
-            })
+            arr.iter()
+                .find(|a| name(a) == "dlink-desktop.apk")
+                .or_else(|| arr.iter().find(|a| name(a).ends_with(".apk")))
         })
         .and_then(|a| a.get("browser_download_url"))
         .and_then(|u| u.as_str())
