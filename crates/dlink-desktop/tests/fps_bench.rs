@@ -3,8 +3,8 @@
 //! 纯逻辑：prefs 解析/序列化、bench 统计；交互：headless 驱动 App 跑完一轮 10s 实测。
 
 use dlink_desktop::app::{
-    bench_numbers, bench_summary, clamp_anim_fps, parse_prefs, prefs_to_string, App, Bench, Opts,
-    SourceKind, DEFAULT_ANIM_FPS, MAX_ANIM_FPS, MIN_ANIM_FPS,
+    bench_numbers, bench_summary, clamp_anim_fps, parse_bounds, parse_prefs, prefs_to_string, usable_rect, App,
+    Bench, Opts, SourceKind, DEFAULT_ANIM_FPS, MAX_ANIM_FPS, MIN_ANIM_FPS,
 };
 use dlink_desktop::theme::ThemeMode;
 use eframe::egui::{self, Pos2, Rect};
@@ -203,4 +203,45 @@ fn app_clock_follows_real_dt_at_30fps() {
         h.frame(1.0 / 30.0);
     }
     assert!(h.app.toast.is_none(), "30fps 下 toast 应在 2.4s 后消失");
+}
+
+/// 底部避让（BYD 原生底栏）：底部去掉 inset 设计像素，整页等比缩放上去；inset=0 原样；默认/解析也测。
+#[test]
+fn usable_rect_keeps_room_for_byd_bottom_bar() {
+    let full = egui::Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1920.0, 1080.0));
+    assert_eq!(usable_rect(full, 0.0), full, "0 不避让");
+    let r = usable_rect(full, 90.0);
+    assert!((r.height() - 990.0).abs() < 0.01, "1080-90=990, got {}", r.height());
+    assert_eq!(r.min, full.min);
+    assert_eq!(r.max.x, full.max.x);
+    // 放大到 2400x1080 屏（k=1）→ 同样抬 90
+    let wide = egui::Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(2400.0, 1080.0));
+    assert!((usable_rect(wide, 90.0).height() - 990.0).abs() < 0.01);
+    // 2K 屏（k=2）→ 抬 180
+    let big = egui::Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(3840.0, 2160.0));
+    assert!((usable_rect(big, 90.0).height() - (2160.0 - 180.0)).abs() < 0.01);
+    // 配置解析 + 序列化
+    assert_eq!(parse_prefs("bottom_inset=120").bottom_inset, 120);
+    assert_eq!(parse_prefs("bottom_inset=9999").bottom_inset, 300);
+    let mut p = parse_prefs("bottom_inset=90");
+    p.ai_base = "x".into();
+    assert!(prefs_to_string(&p, 0, "x", "m", "k").contains("bottom_inset=90"));
+}
+
+/// 卡片式打开 App：`app_bounds=宽x高` 解析（非法/空 → 全屏），并随 dlink.conf 存取。
+#[test]
+fn app_bounds_parsing_and_prefs_roundtrip() {
+    assert_eq!(parse_bounds("1200x760"), Some((1200, 760)));
+    assert_eq!(parse_bounds(" 1100 X 700 "), Some((1100, 700)));
+    assert_eq!(parse_bounds("1920*1080"), Some((1920, 1080)));
+    assert_eq!(parse_bounds(""), None);
+    assert_eq!(parse_bounds("abc"), None);
+    assert_eq!(parse_bounds("100x100"), None, "太小的值拒绝（走全屏）");
+    assert_eq!(parse_bounds("9999x700"), None);
+    let p = parse_prefs("app_bounds=1200x760\n");
+    assert_eq!(p.app_bounds, "1200x760");
+    assert_eq!(parse_prefs("").app_bounds, "", "默认全屏");
+    let mut q = parse_prefs("app_bounds=1200x760");
+    q.ai_base = "x".into();
+    assert!(prefs_to_string(&q, 0, "x", "m", "k").contains("app_bounds=1200x760"));
 }

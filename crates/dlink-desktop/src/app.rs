@@ -61,7 +61,8 @@ impl MediaState {
     }
     pub fn fmt_pos(&self) -> (String, String) {
         let f = |s: f32| format!("{}:{:02}", (s / 60.0) as u32, (s % 60.0) as u32);
-        (f(self.pos), f(self.dur))
+        // 真实媒体（bridge）拿不到总时长：右边显示 --:--
+        (f(self.pos), if self.dur > 0.0 { f(self.dur) } else { "--:--".to_string() })
     }
 }
 
@@ -158,6 +159,8 @@ pub struct App {
     /// 翻页方向：+1 下一屏（新页从右侧滑入）、-1 上一屏
     page_dir: f32,
     pub media: MediaState,
+    /// 媒体数据来自车机（bridge 抓到真实播放信息）→ 控制按钮走 bridge `media …`，不再动演示库
+    pub media_real: bool,
     pub nav: NavState,
     pub theme_mode: ThemeMode,
     pub pal: Palette,
@@ -241,6 +244,17 @@ pub struct Prefs {
     pub anim_fps: u64,
     /// 打开性能统计日志（dlink.conf 的 `stats=1`；车机上没法给 app 进程塞环境变量）
     pub stats: bool,
+    /// 底部避让（设计像素）：BYD 原生底栏（返回/主页/多任务/相机…）是系统窗口、盖在 Dock 上面，
+    /// 把整页等比缩到 `1080 - bottom_inset` 里，Dock 就抬到系统栏之上。车机默认 90，PC 0。
+    pub bottom_inset: u32,
+    /// 卡片式打开 App：`宽x高`（真实像素，如 `1200x760`）；空 = 全屏。
+    /// 走 `ActivityOptions.setLaunchBounds`，只有车机 ROM 开了 freeform/多窗口才生效（不支持就仍全屏）。
+    pub app_bounds: String,
+}
+
+/// 车机默认底部避让 90 设计像素（按 1080 高算 ≈ 8%），PC 0
+pub fn default_bottom_inset() -> u32 {
+    if cfg!(target_os = "android") { 90 } else { 0 }
 }
 
 impl Default for Prefs {
@@ -254,6 +268,8 @@ impl Default for Prefs {
             ai_key: a.api_key,
             anim_fps: DEFAULT_ANIM_FPS,
             stats: false,
+            bottom_inset: default_bottom_inset(),
+            app_bounds: String::new(),
         }
     }
 }
@@ -278,6 +294,12 @@ fn apply_pref_line(p: &mut Prefs, line: &str) {
                 }
             }
             "stats" => p.stats = matches!(v.trim(), "1" | "true" | "on" | "yes"),
+            "bottom_inset" => {
+                if let Ok(n) = v.trim().parse::<u32>() {
+                    p.bottom_inset = n.min(300);
+                }
+            }
+            "app_bounds" => p.app_bounds = v.trim().to_string(),
             _ => {}
         }
     }
@@ -295,7 +317,7 @@ pub fn parse_prefs(text: &str) -> Prefs {
 /// 序列化 dlink.conf（save_prefs 用；纯函数便于测试）。
 pub fn prefs_to_string(p: &Prefs, accent_rgb: u32, ai_base: &str, ai_model: &str, ai_key: &str) -> String {
     format!(
-        "map={}\nmusic={}\naccent={:06X}\nai_base={}\nai_model={}\nai_key={}\nanim_fps={}\nstats={}\n",
+        "map={}\nmusic={}\naccent={:06X}\nai_base={}\nai_model={}\nai_key={}\nanim_fps={}\nstats={}\nbottom_inset={}\napp_bounds={}\n",
         p.map_idx,
         p.music_idx,
         accent_rgb,
@@ -303,7 +325,9 @@ pub fn prefs_to_string(p: &Prefs, accent_rgb: u32, ai_base: &str, ai_model: &str
         ai_model.trim(),
         ai_key.trim(),
         p.anim_fps,
-        if p.stats { 1 } else { 0 }
+        if p.stats { 1 } else { 0 },
+        p.bottom_inset,
+        p.app_bounds.trim()
     )
 }
 
@@ -324,6 +348,14 @@ fn load_prefs() -> Prefs {
         if matches!(s.trim(), "1" | "true" | "on" | "yes") {
             p.stats = true;
         }
+    }
+    if let Ok(s) = std::env::var("DLINK_BOTTOM_INSET") {
+        if let Ok(n) = s.trim().parse::<u32>() {
+            p.bottom_inset = n.min(300);
+        }
+    }
+    if let Ok(s) = std::env::var("DLINK_APP_BOUNDS") {
+        p.app_bounds = s.trim().to_string();
     }
     // PC 联调：DLINK_AI_KEY / DLINK_AI_BASE / DLINK_AI_MODEL 覆盖配置（不用把 key 写进文件）
     if let Ok(k) = std::env::var("DLINK_AI_KEY") {
@@ -381,6 +413,30 @@ pub const IDLE_MS: u64 = 1000;
 
 pub fn clamp_anim_fps(v: u64) -> u64 {
     v.clamp(MIN_ANIM_FPS, MAX_ANIM_FPS)
+}
+
+/// 解析卡片尺寸 `宽x高`（真实像素，如 `1200x760`）；非法/空 → None（= 全屏打开）
+pub fn parse_bounds(s: &str) -> Option<(i32, i32)> {
+    let t = s.trim().to_ascii_lowercase().replace('X', "x").replace("*", "x");
+    let (w, h) = t.split_once('x')?;
+    let w: i32 = w.trim().parse().ok()?;
+    let h: i32 = h.trim().parse().ok()?;
+    if (320..=4096).contains(&w) && (240..=4096).contains(&h) {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+/// 整页可用区域：`full` 底部去掉 `inset_design` 条（设计像素，按 1080 高的缩放比例换算）。
+/// BYD 原生底栏盖在 Dock 上时用它把整页抬到系统栏上面；PC/无避让时原样返回。
+pub fn usable_rect(full: egui::Rect, inset_design: f32) -> egui::Rect {
+    if inset_design <= 0.0 || full.height() <= 1.0 {
+        return full;
+    }
+    let k = (full.height() / 1080.0).min(full.width() / 1920.0);
+    let inset = inset_design * k;
+    egui::Rect::from_min_max(full.min, egui::pos2(full.max.x, (full.max.y - inset).max(full.min.y + 1.0)))
 }
 
 /// 帧率实测时长（秒）
@@ -594,6 +650,7 @@ impl App {
             v,
             src,
             media: MediaState::default(),
+            media_real: false,
             nav: NavState::default(),
             theme_mode: opts.theme,
             pal,
@@ -685,6 +742,34 @@ impl App {
     }
 
     /// 下发车控指令；只读数据源返回 false（并提示），调用方据此决定要不要弹“成功”toast。
+    /// 媒体控制：真实源（bridge 抓到车机媒体）→ 经 TCP 让 bridge 执行 `input keyevent`；
+    /// 否则操作内置演示歌单（不动真车）。
+    pub fn media_control(&mut self, cmd: &str) {
+        if self.media_real && Self::bridge_media_cmd(cmd) {
+            return;
+        }
+        match cmd {
+            "next" => self.media.next(),
+            "prev" => self.media.prev(),
+            _ => self.media.playing = !self.media.playing,
+        }
+    }
+
+    /// 给 bridge 发一行 `media <cmd>`（127.0.0.1:45678），收到 `ok` 才算成功
+    fn bridge_media_cmd(cmd: &str) -> bool {
+        use std::io::{Read, Write};
+        let Ok(addr) = "127.0.0.1:45678".parse() else { return false };
+        let Ok(mut s) = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250)) else {
+            return false;
+        };
+        let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(600)));
+        if s.write_all(format!("media {cmd}\n").as_bytes()).is_err() {
+            return false;
+        }
+        let mut buf = [0u8; 8];
+        matches!(s.read(&mut buf), Ok(n) if n >= 2 && &buf[..2] == b"ok")
+    }
+
     pub fn cmd(&mut self, c: ControlCommand) -> bool {
         if self.read_only_source() {
             self.toast("只读数据源 · 车控指令未下发");
@@ -864,9 +949,18 @@ impl App {
     }
 
     /// 打开默认地图（高德车机版等）；PC 预览只弹提示
+    /// 启动 App：配置了 `app_bounds=宽x高` 就试卡片窗口（ActivityOptions.setLaunchBounds，居中），
+    /// 否则全屏；ROM 不支持 freeform 时系统忽略 bounds（仍全屏打开，不报错）。
+    fn launch_pkg(&self, pkg: &str) -> bool {
+        match parse_bounds(&self.prefs.app_bounds) {
+            Some((w, h)) => launcher::launch_package_in_card(pkg, w, h),
+            None => launcher::launch_package(pkg),
+        }
+    }
+
     pub fn launch_map(&mut self) {
         let (name, pkg) = self.map_choice();
-        if launcher::launch_package(&pkg) {
+        if self.launch_pkg(&pkg) {
             self.toast(format!("打开 {name}"));
         } else {
             #[cfg(target_os = "android")]
@@ -878,7 +972,7 @@ impl App {
 
     pub fn launch_music(&mut self) {
         let (name, pkg) = self.music_choice();
-        if launcher::launch_package(&pkg) {
+        if self.launch_pkg(&pkg) {
             self.toast(format!("打开 {name}"));
         } else {
             #[cfg(target_os = "android")]
@@ -959,13 +1053,13 @@ impl App {
             self.cmd(ControlCommand::FanDelta(-1));
         }
         if space {
-            self.media.playing = !self.media.playing;
+            self.media_control("toggle");
         }
         if n {
-            self.media.next();
+            self.media_control("next");
         }
         if p {
-            self.media.prev();
+            self.media_control("prev");
         }
         if t {
             self.cycle_theme();
@@ -1155,6 +1249,19 @@ impl App {
         // ---- vehicle data ----
         self.v = self.src.poll(dt);
         self.source_label = self.src.source_name();
+        // 真实媒体：bridge 行里带 mt/ma/mp/mpos（来自 `dumpsys media_session`）时覆盖演示歌单
+        self.media_real = self.v.media_title.is_some();
+        if let Some(t) = &self.v.media_title {
+            self.media.title = t.clone();
+            self.media.artist = self.v.media_artist.clone().unwrap_or_default();
+            self.media.album.clear();
+            self.media.svc = "蓝牙音乐".to_string();
+            self.media.playing = self.v.media_playing.unwrap_or(false);
+            if let Some(p) = self.v.media_pos_s {
+                self.media.pos = p;
+            }
+            self.media.dur = 0.0;
+        }
         if self.v.data_valid {
             self.disp_soc = theme::ease(self.disp_soc, self.v.soc, 3.5, dt);
             self.disp_range = theme::ease(self.disp_range, self.v.range_km, 3.5, dt);
@@ -1188,7 +1295,7 @@ impl App {
             self.fan_angle += dt * (1.2 + self.v.ac.fan as f32 * 0.9);
         }
         // ---- media ----
-        if self.media.playing {
+        if self.media.playing && !self.media_real {
             self.media.pos += raw_dt.min(2.0);
             if self.media.pos >= self.media.dur {
                 self.media.next();
@@ -1323,7 +1430,15 @@ impl App {
         self.pal = theme::resolve_palette(self.theme_mode, self.is_night()).with_accent(self.accent);
 
         let pal = self.pal;
-        let screen = ui.max_rect();
+        let full = ui.max_rect();
+        // BYD 原生底栏（返回/主页/多任务/相机…）是系统窗口、盖在我们 Dock 上方，第三方桌面藏不掉：
+        // 按 `bottom_inset`（设计像素，车机默认 90 / PC 0）把画布底部让出来，整页等比缩进
+        // `1080 - inset` 的高度里，Dock 就抬到系统栏上面；让出来的底部条涂成背景色。
+        let screen = usable_rect(full, self.prefs.bottom_inset as f32);
+        if screen.max.y < full.max.y {
+            let band = egui::Rect::from_min_max(egui::pos2(full.min.x, screen.max.y), full.max);
+            ui.painter().rect_filled(band, 0.0, pal.bg_bottom);
+        }
         let cv = Cv::new(ui, screen, pal);
         // 静态底图 = 渐变 + 光晕 + 本页所有卡片底板/描边/阴影 + Dock，按 (主题, 页面, 尺寸) 烘焙成一张纹理，
         // 每帧只画一个 quad；相应的 cv.card() / Dock 底板会自动跳过。

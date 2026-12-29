@@ -137,6 +137,17 @@ fn map_card(ui: &mut egui::Ui, cv: &Cv, app: &mut App) {
         app.home_car = !app.home_car;
         app.toast(if app.home_car { "已切到 车模壁纸（车身/车门状态）" } else { "已切到 地图壁纸" });
     }
+    // 地图壁纸模式下，点卡片任意处（除右上切换按钮）→ 打开默认地图 App（高德地图车机版）
+    if !app.home_car {
+        let click_pos = ui.input(|i| if i.pointer.primary_clicked() { i.pointer.interact_pos() } else { None });
+        if let Some(p) = click_pos {
+            if cv.sr(card).contains(p) && !cv.sr(tog).contains(p) {
+                app.launch_map();
+            }
+        }
+        let hint = format!("轻点卡片打开{}", app.map_choice().0);
+        m.text(card.max.x - 30.0, card.max.y - 26.0, Align2::RIGHT_CENTER, &hint, 13.5, false, with_alpha(pal.text, 0.55));
+    }
 }
 
 /// 地图壁纸（原地图卡内容）
@@ -489,13 +500,15 @@ fn music_card(ui: &mut egui::Ui, cv: &Cv, app: &mut App) {
     // 进度条（点击/按住跳转，悬停加粗）
     let seek = dr(x0, 300.0, bw, 40.0);
     let sresp = hit(ui, cv, seek, "md_seek");
-    if sresp.clicked() || sresp.is_pointer_button_down_on() {
+    // 真实媒体（bridge）不知道总时长（dur=0）→ 不能拖进度，只画进度轨道
+    let seekable = app.media.dur > 0.0;
+    if seekable && (sresp.clicked() || sresp.is_pointer_button_down_on()) {
         if let Some(p) = sresp.interact_pointer_pos() {
             let frac = ((p.x - cv.sp(x0, 0.0).x) / (bw * cv.k)).clamp(0.0, 1.0);
             app.media.pos = frac * app.media.dur;
         }
     }
-    let frac = (app.media.pos / app.media.dur.max(1.0)).clamp(0.0, 1.0);
+    let frac = if seekable { (app.media.pos / app.media.dur).clamp(0.0, 1.0) } else { 0.0 };
     let sh = theme::anim_bool(cv, sresp.id.with("h"), sresp.hovered() || sresp.is_pointer_button_down_on(), 0.12);
     let th = 6.0 + 2.4 * sh;
     let ty = 320.0 - th * 0.5;
@@ -514,7 +527,7 @@ fn music_card(ui: &mut egui::Ui, cv: &Cv, app: &mut App) {
     // 控制：上一首 / 播放 / 下一首 / 播放列表
     let cyc = 412.0;
     if theme::icon_button(ui, cv, dr(x0 - 4.0, cyc - 26.0, 52.0, 52.0), "md_prev", Icon::Prev, false, true) {
-        app.media.prev();
+        app.media_control("prev");
     }
     let pr = dr(x0 + 70.0, cyc - 30.0, 60.0, 60.0);
     let resp = hit(ui, cv, pr, "md_play");
@@ -530,10 +543,10 @@ fn music_card(ui: &mut egui::Ui, cv: &Cv, app: &mut App) {
         cv.icon(Icon::Play, pr.center().x + 2.0, pr.center().y, isz, Color32::WHITE, 1.1);
     }
     if resp.clicked() {
-        app.media.playing = !app.media.playing;
+        app.media_control("toggle");
     }
     if theme::icon_button(ui, cv, dr(x0 + 148.0, cyc - 26.0, 52.0, 52.0), "md_next", Icon::Next, false, true) {
-        app.media.next();
+        app.media_control("next");
     }
     let pl = dr(right - 112.0, cyc - 22.0, 112.0, 44.0);
     let presp = hit(ui, cv, pl, "md_playlist");
@@ -541,7 +554,12 @@ fn music_card(ui: &mut egui::Ui, cv: &Cv, app: &mut App) {
     cv.fill(pl, 22.0, mix(pal.chip_bg(), pal.card_hi, pl_hn));
     cv.text(pl.center().x, pl.center().y - 1.0, Align2::CENTER_CENTER, "播放列表", 15.0, false, pal.text2);
     if presp.clicked() {
-        app.toast("播放列表：蓝牙音乐 · 4 首");
+        if app.media_real {
+            // 真实媒体：没有本地歌单，「播放列表」直接打开默认音乐 App
+            app.launch_music();
+        } else {
+            app.toast("播放列表：蓝牙音乐 · 4 首");
+        }
     }
 }
 

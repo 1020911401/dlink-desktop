@@ -114,6 +114,20 @@ pub fn launch_package(pkg: &str) -> bool {
 }
 
 /// 打开系统拨号盘（蓝牙电话入口）
+/// 卡片（窗口）方式启动：`ActivityOptions.setLaunchBounds(Rect)`（居中 card_w×card_h 像素）。
+/// 仅当车机 ROM 打开 freeform / 多窗口能力时生效；不支持时系统一般会忽略 bounds，等同全屏（仍能打开）。
+pub fn launch_package_in_card(pkg: &str, card_w: i32, card_h: i32) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        jni_impl::launch_card(pkg, card_w, card_h)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (pkg, card_w, card_h);
+        false
+    }
+}
+
 pub fn launch_dialer() -> bool {
     #[cfg(target_os = "android")]
     {
@@ -389,6 +403,58 @@ mod jni_impl {
         });
         let ok = r.unwrap_or(false);
         eprintln!("[dlink] launch_pkg {pkg} -> {ok}");
+        ok
+    }
+
+    /// 屏幕像素尺寸：Resources.getDisplayMetrics() → widthPixels/heightPixels
+    fn screen_size(env: &mut jni::JNIEnv, activity: &JObject) -> Option<(i32, i32)> {
+        let res = env.call_method(activity, "getResources", "()Landroid/content/res/Resources;", &[]).ok()?.l().ok()?;
+        let dm = env.call_method(&res, "getDisplayMetrics", "()Landroid/util/DisplayMetrics;", &[]).ok()?.l().ok()?;
+        let w = env.get_field(&dm, "widthPixels", "I").ok()?.i().ok()?;
+        let h = env.get_field(&dm, "heightPixels", "I").ok()?.i().ok()?;
+        Some((w, h))
+    }
+
+    /// 卡片式启动：`ActivityOptions.makeBasic().setLaunchBounds(Rect 居中 card_w×card_h)` →
+    /// `startActivity(intent, options.toBundle())`；任何一步失败都回退普通 startActivity（全屏），保证能打开。
+    pub fn launch_card(pkg: &str, card_w: i32, card_h: i32) -> bool {
+        let r = with_activity(|env, activity| {
+            let intent = launch_intent(env, activity, pkg)?;
+            add_new_task(env, &intent);
+            let (sw, sh) = screen_size(env, activity).unwrap_or((1920, 1080));
+            let w = card_w.clamp(320, sw);
+            let h = card_h.clamp(240, sh);
+            let x = (sw - w) / 2;
+            let y = (sh - h) / 2;
+            let bounds_ok = (|| -> Option<()> {
+                let rect = env.new_object(
+                    "android/graphics/Rect",
+                    "(IIII)V",
+                    &[JValue::Int(x), JValue::Int(y), JValue::Int(x + w), JValue::Int(y + h)],
+                ).ok()?;
+                let opts = env.call_static_method("android/app/ActivityOptions", "makeBasic", "()Landroid/app/ActivityOptions;", &[]).ok()?.l().ok()?;
+                let _ = env.call_method(&opts, "setLaunchBounds", "(Landroid/graphics/Rect;)Landroid/app/ActivityOptions;", &[JValue::Object(&rect)]);
+                let b = env.call_method(&opts, "toBundle", "()Landroid/os/Bundle;", &[]).ok()?.l().ok()?;
+                env.call_method(activity, "startActivity", "(Landroid/content/Intent;Landroid/os/Bundle;)V", &[JValue::Object(&intent), JValue::Object(&b)]).ok()?;
+                Some(())
+            })().is_some();
+            if bounds_ok {
+                eprintln!("[dlink] launch_card {pkg} bounds={x},{y} {w}x{h} (screen {sw}x{sh})");
+                return Some(true);
+            }
+            eprintln!("[dlink] launch_card {pkg} bounds 失败 → 回落全屏 startActivity");
+            match env.call_method(activity, "startActivity", "(Landroid/content/Intent;)V", &[JValue::Object(&intent)]) {
+                Ok(_) => Some(true),
+                Err(e) => {
+                    eprintln!("[dlink] jni: startActivity(card fallback) err: {e}");
+                    Some(false)
+                }
+            }
+        });
+        let ok = r.unwrap_or(false);
+        if !ok {
+            eprintln!("[dlink] launch_card {pkg} -> false");
+        }
         ok
     }
 

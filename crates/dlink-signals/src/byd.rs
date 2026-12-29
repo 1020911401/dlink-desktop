@@ -537,6 +537,7 @@ impl BridgeSource {
     fn apply(&mut self, line: &str) -> bool {
         let mut any = false;
         let mut kwh_seen = false;
+        let mut media_seen = false;
         for kv in line.split_whitespace() {
             let Some((k, v)) = kv.split_once('=') else { continue };
             match k {
@@ -570,6 +571,25 @@ impl BridgeSource {
                         self.st.charging = i == 1;
                     }
                 }
+                // 媒体（bridge 的 dumpsys media_session 抓取结果；mt=标题 ma=艺人 mp=播放中 mpos=秒）
+                "mt" if !v.is_empty() => {
+                    self.st.media_title = Some(pct_decode(v));
+                    media_seen = true;
+                }
+                "ma" => {
+                    self.st.media_artist = Some(pct_decode(v));
+                    media_seen = true;
+                }
+                "mp" => {
+                    self.st.media_playing = Some(v == "1");
+                    media_seen = true;
+                }
+                "mpos" => {
+                    if let Ok(f) = v.parse::<f32>() {
+                        self.st.media_pos_s = Some(f);
+                        media_seen = true;
+                    }
+                }
                 "proto" => {
                     if let Some(p) = Protocol::parse(v) {
                         self.proto = p;
@@ -579,6 +599,13 @@ impl BridgeSource {
             }
         }
         self.st.battery_kwh_valid = kwh_seen;
+        if !media_seen {
+            // 车机没在放东西（或 bridge 没抓到）：清掉，UI 回落到演示数据
+            self.st.media_title = None;
+            self.st.media_artist = None;
+            self.st.media_playing = None;
+            self.st.media_pos_s = None;
+        }
         if any {
             self.st.data_valid = true;
         }
@@ -705,6 +732,25 @@ mod tests {
         assert!(st.battery_kwh_valid);
         assert!(!st.fuel_valid);
         assert!(b.source_name().contains("CANFD"));
+    }
+
+    #[test]
+    fn bridge_source_parses_media_fields_and_clears_when_absent() {
+        let mut b = BridgeSource::new("127.0.0.1:1");
+        let any = b.apply("soc=58 range=60 mt=%E4%B8%80%E8%B7%AF%E5%90%91%E5%8C%97 ma=%E5%91%A8%E6%9D%B0%E4%BC%A6 mp=1 mpos=87.5 proto=CAN");
+        assert!(any);
+        let st = b.poll(0.0);
+        assert_eq!(st.media_title.as_deref(), Some("一路向北"));
+        assert_eq!(st.media_artist.as_deref(), Some("周杰伦"));
+        assert_eq!(st.media_playing, Some(true));
+        assert_eq!(st.media_pos_s, Some(87.5));
+        // 下一行没带媒体字段（没在播放 / bridge 没抓到）→ 清掉
+        let any2 = b.apply("soc=58 range=60 proto=CAN");
+        assert!(any2);
+        let st2 = b.poll(0.0);
+        assert!(st2.media_title.is_none());
+        assert!(st2.media_playing.is_none());
+        assert!(st2.media_pos_s.is_none());
     }
 
     #[test]

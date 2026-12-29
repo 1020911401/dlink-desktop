@@ -553,15 +553,17 @@ pub fn apply(app: &mut App, plan: &AiPlan) -> Vec<String> {
                 }
             }
             AiAction::Play(on) => {
-                app.media.playing = *on;
+                if app.media.playing != *on {
+                    app.media_control("toggle");
+                }
                 done.push(if *on { "播放".into() } else { "暂停".to_string() });
             }
             AiAction::Next => {
-                app.media.next();
+                app.media_control("next");
                 done.push(format!("下一首：{}", app.media.title));
             }
             AiAction::Prev => {
-                app.media.prev();
+                app.media_control("prev");
                 done.push(format!("上一首：{}", app.media.title));
             }
         }

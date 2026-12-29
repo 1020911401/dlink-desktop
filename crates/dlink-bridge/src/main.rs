@@ -10,7 +10,9 @@
 //!   adb shell "chmod 755 /data/local/tmp/dlink-bridge && (/data/local/tmp/dlink-bridge >/dev/null 2>&1 &)"
 //!
 //! 协议：TCP 连 127.0.0.1:45678，发送任意以换行结尾的一行，服务端回一行
-//!   `soc=78.0 range=85.0 charging=1 kwh=14.5 proto=CAN ts=1730000000`
+//!   `soc=78.0 range=85.0 charging=1 kwh=14.5 proto=CAN mode=daemon ts=1730000000 mt=... ma=... mp=1 mpos=87.5`
+//!   媒体字段（mt=歌名百分号编码、ma=艺人、mp=1 播放中、mpos=秒）来自 `dumpsys media_session`，没有就不带。
+//! 发 `media next|prev|play|pause|toggle\n` → 服务端执行 `input keyevent 85/87/88` 并回 `ok`（媒体控制）。
 //!
 //! 参数：
 //!   --port 45678          监听端口
@@ -23,12 +25,89 @@
 //!   --no-daemon           强制走 service call
 
 use dlink_signals::byd::*;
+use dlink_signals::model::pct_encode;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_JAR: &str = "/data/local/tmp/dlink-binder.jar";
+
+/// 车机当前媒体信息（`dumpsys media_session` 解析出来的）
+#[derive(Clone, Debug, Default, PartialEq)]
+struct MediaInfo {
+    title: String,
+    artist: String,
+    playing: bool,
+    /// 播放位置（秒）
+    pos: f32,
+}
+
+/// 解析 `dumpsys media_session`：找一个带 `description=`（`标题, 艺人`）的 session，
+/// 以及所有 `state=PlaybackState {state=N(…), position=ms, …}`，优先 playing(3) → paused(2) → 其它。
+fn parse_media_dump(text: &str) -> Option<MediaInfo> {
+    fn take_state(low: &str) -> Option<i32> {
+        let brace = low.find('{')?;
+        let rest = &low[brace..];
+        let k = rest.find("state=")?;
+        let d: String = rest[k + 6..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        d.parse().ok()
+    }
+    fn take_pos(low: &str) -> Option<f32> {
+        let i = low.find("position=")?;
+        let d: String = low[i + 9..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        d.parse::<f32>().ok().map(|ms| ms / 1000.0)
+    }
+    fn take_desc(line: &str) -> Option<(String, String)> {
+        let i = line.find("description=")?;
+        let rest = line[i + 12..].trim().trim_end_matches(|c| c == ',' || c == '}' || c == ' ');
+        if rest.is_empty() {
+            return None;
+        }
+        let mut it = rest.splitn(2, ", ");
+        let title = it.next()?.trim().to_string();
+        let artist = it.next().unwrap_or("").trim().to_string();
+        if title.is_empty() {
+            return None;
+        }
+        Some((title, artist))
+    }
+    let mut desc: Option<(String, String)> = None;
+    let mut states: Vec<(i32, f32)> = Vec::new();
+    for line in text.lines() {
+        let low = line.to_ascii_lowercase();
+        if low.contains("playbackstate") {
+            if let Some(st) = take_state(&low) {
+                states.push((st, take_pos(&low).unwrap_or(0.0)));
+            }
+        }
+        if desc.is_none() && line.contains("description=") {
+            desc = take_desc(line);
+        }
+    }
+    let (title, artist) = desc?;
+    states.sort_by_key(|(st, _)| match st {
+        3 => 0,
+        2 => 1,
+        _ => 2,
+    });
+    let (st, pos) = states.first().copied().unwrap_or((0, 0.0));
+    Some(MediaInfo { title, artist, playing: st == 3, pos })
+}
+
+/// 媒体字段拼进状态行（无媒体 → 空串）
+fn media_suffix(m: &Option<MediaInfo>) -> String {
+    match m {
+        Some(m) if !m.title.is_empty() => format!(
+            " mt={} ma={} mp={} mpos={:.1}",
+            pct_encode(&m.title),
+            pct_encode(&m.artist),
+            if m.playing { 1 } else { 0 },
+            m.pos
+        ),
+        _ => String::new(),
+    }
+}
 
 fn now_ts() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -156,6 +235,27 @@ fn handle(mut stream: TcpStream, shared: Arc<Mutex<String>>) {
     let mut req = String::new();
     let mut r = BufReader::new(&stream);
     let _ = r.read_line(&mut req);
+    let req = req.trim();
+    // 媒体控制：`media next|prev|play|pause|toggle` → input keyevent（shell 身份可按全局媒体键）
+    if let Some(cmd) = req.strip_prefix("media ") {
+        let key = match cmd.trim() {
+            "next" => Some("87"),
+            "prev" => Some("88"),
+            "play" | "pause" | "toggle" => Some("85"),
+            _ => None,
+        };
+        if let Some(k) = key {
+            let ok = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("input keyevent {k}"))
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            let _ = stream.write_all(if ok { b"ok\n" } else { b"err\n" });
+            let _ = stream.flush();
+            return;
+        }
+    }
     let line = shared.lock().map(|g| g.clone()).unwrap_or_default();
     let _ = stream.write_all(line.as_bytes());
     let _ = stream.write_all(b"\n");
@@ -234,8 +334,24 @@ fn main() {
     }
 
     let shared = Arc::new(Mutex::new(String::from("proto=none ts=0")));
+    // 媒体轮询（`dumpsys media_session`，2 秒一次）：解析出 歌名/艺人/播放中/位置 → 拼到状态行
+    let media: Arc<Mutex<Option<MediaInfo>>> = Arc::new(Mutex::new(None));
+    if !fake {
+        let m2 = media.clone();
+        std::thread::spawn(move || loop {
+            if let Ok(out) = std::process::Command::new("sh").arg("-c").arg("dumpsys media_session 2>/dev/null").output() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let parsed = parse_media_dump(&text);
+                if let Ok(mut g) = m2.lock() {
+                    *g = parsed;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2000));
+        });
+    }
     if !fake {
         let shared = shared.clone();
+        let media_for_poll = media.clone();
         std::thread::spawn(move || {
             let mut reader = Reader {
                 shell,
@@ -255,8 +371,9 @@ fn main() {
                 let (line, got) = reader.read_all();
                 let us = t0.elapsed().as_micros();
                 if got {
+                    let ms = media_suffix(&media_for_poll.lock().ok().and_then(|g| g.clone()));
                     if let Ok(mut g) = shared.lock() {
-                        *g = line.clone();
+                        *g = format!("{line}{ms}");
                     }
                     last_ok = Some(Instant::now());
                     if let Some(p) = &ready_file {
@@ -303,5 +420,54 @@ fn main() {
             }
             Err(_) => std::thread::sleep(Duration::from_millis(50)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dlink_signals::model::{pct_decode, pct_encode};
+
+    const DUMP_PLAYING: &str = "MEDIA SESSION SERVICE (dumpsys media_session)\n\
+  com.android.bluetooth (pid=1234)\n\
+    Media session: ...\n\
+    state=PlaybackState {state=3(PLAYING), position=87000, buffered position=120000, speed=1.0, updated=99, actions=100, error code=0, custom actions=[], active item id=-1, queue id=null}\n\
+    metadata: size=10, description=一路向北, 周杰伦\n";
+
+    const DUMP_PAUSED: &str = "  state=PlaybackState {state=2(PAUSED), position=43000, speed=0.0}\n\
+    metadata: size=4, description=晴天, 周杰伦\n";
+
+    #[test]
+    fn parse_media_dump_finds_playing_session() {
+        let m = parse_media_dump(DUMP_PLAYING).expect("应解析出媒体");
+        assert_eq!(m.title, "一路向北");
+        assert_eq!(m.artist, "周杰伦");
+        assert!(m.playing);
+        assert!((m.pos - 87.0).abs() < 0.01, "pos={}", m.pos);
+    }
+
+    #[test]
+    fn parse_media_dump_paused_and_empty() {
+        let m = parse_media_dump(DUMP_PAUSED).expect("paused 也算");
+        assert_eq!(m.title, "晴天");
+        assert!(!m.playing);
+        assert!(parse_media_dump("").is_none());
+        assert!(parse_media_dump("no metadata here").is_none());
+    }
+
+    #[test]
+    fn media_suffix_percent_encodes_cjk_and_roundtrips() {
+        let m = Some(MediaInfo { title: "一路向北".into(), artist: "周杰伦".into(), playing: true, pos: 12.5 });
+        let sfx = media_suffix(&m);
+        assert!(sfx.contains(" mt=%E4%B8%80%E8%B7%AF%E5%90%91%E5%8C%97 "), "{sfx}");
+        assert!(sfx.contains(" mp=1 "), "{sfx}");
+        assert!(sfx.contains(" mpos=12.5"), "{sfx}");
+        // 每个 token 都是 key=value，值里没有空格（否则 app 的 split_whitespace 会切碎）
+        assert!(sfx.split_whitespace().all(|t| t.contains('=') && t.len() > 2), "坏 token: {sfx}");
+        assert_eq!(pct_decode("%E4%B8%80%E8%B7%AF%E5%90%91%E5%8C%97"), "一路向北");
+        assert_eq!(pct_decode(&pct_encode("A B-_.~%")), "A B-_.~%");
+        assert_eq!(pct_decode("A%E4%B8%80B"), "A一B");
+        assert_eq!(pct_decode("100%"), "100%");
+        assert!(media_suffix(&None).is_empty());
     }
 }

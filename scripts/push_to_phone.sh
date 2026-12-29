@@ -34,6 +34,16 @@ for f in "${FILES[@]}"; do
 done
 echo "== 已推到 /sdcard/Download/dlink/（$(echo "${FILES[@]}" | wc -w) 个文件）"
 
+# 不需要 root：Termux 是 debuggable（F-Droid 版）时，用 run-as 把文件 base64 写进 ~/dlink（/sdcard 是 noexec）
+if "${A[@]}" shell "run-as com.termux true" >/dev/null 2>&1; then
+  for f in "${FILES[@]}"; do
+    b="$(basename "$f")"
+    base64 -w0 "$ROOT/$f" | "${A[@]}" shell "run-as com.termux sh -c 'base64 -d > files/home/dlink/$b'" || echo "run-as 写入失败: $b"
+  done
+  "${A[@]}" shell "run-as com.termux sh -c 'cd files/home/dlink && chmod 700 dlink-bridge dlink-probe'" >/dev/null 2>&1
+  echo "== 已用 run-as 写入 Termux 家目录 ~/dlink（无需 root，可直接 sh phone_install_car.sh）"
+fi
+
 # Termux 家目录不是 /sdcard（/sdcard 挂载 noexec 不能直接跑二进制）：
 # 有 Termux 且手机已 root 时，自动拷到 ~/dlink 并 chmod
 if "${A[@]}" shell "pm list packages 2>/dev/null | grep -q com.termux"; then

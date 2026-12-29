@@ -142,8 +142,56 @@ pub struct VehicleState {
     /// 燃油/电量等字段是否为真实值（纯电/未读到该信号时为 false）。
     pub fuel_valid: bool,
     pub battery_kwh_valid: bool,
+    // ---- 媒体（bridge 从 `dumpsys media_session` 抓的真实播放信息；None = 没有/未接 bridge）----
+    pub media_title: Option<String>,
+    pub media_artist: Option<String>,
+    pub media_playing: Option<bool>,
+    pub media_pos_s: Option<f32>,
     // ---- 元信息 ----
     pub data_valid: bool,
+}
+
+/// URL 百分号编码：只保留 ASCII 字母数字与 `-_.~`，其它按 UTF-8 字节 `%XX`
+/// （bridge 行协议是 `key=value` 空格分隔，中文歌名要编码后才能放进去）。
+pub fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.as_bytes() {
+        let c = *b as char;
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~') {
+            out.push(c);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+/// `pct_encode` 的逆操作；非法 `%` 序列按原样保留。
+pub fn pct_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(a), Some(b)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push(a * 16 + b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 impl Default for VehicleState {
@@ -187,6 +235,10 @@ impl Default for VehicleState {
             ],
             week_elec_kwh100: [14.2, 13.1, 15.6, 11.8, 13.4, 12.9, 13.9],
             week_km: [42.0, 36.5, 51.2, 28.4, 39.8, 44.1, 32.4],
+            media_title: None,
+            media_artist: None,
+            media_playing: None,
+            media_pos_s: None,
             data_valid: true,
         }
     }
